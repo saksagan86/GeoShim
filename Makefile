@@ -15,10 +15,8 @@ GeoShim_CFLAGS = -fobjc-arc -Wall
 # Diagnostic build: prevent all application-side work inside GeoShim's ctor.
 GeoShim_CFLAGS += -DGEOSHIM_DIAG_INERT_APP=1
 GeoShim_FRAMEWORKS = CoreLocation Foundation
-# libSandy (roothide fork): the app-side fallback applies a sandbox profile so
-# it can read the prefs plist from inside a sandboxed app. Only the app branch
-# calls it; locationd never does.
-GeoShim_LIBRARIES = sandy
+# Pure-injection diagnostic: no app fallback is compiled, so libSandy is
+# deliberately NOT linked. The locationd hook does not depend on libSandy.
 
 # The identifier lives in one place. Paths are resolved at runtime from the
 # binary's own location (GSPaths.m), so there is no compile-time prefix and no

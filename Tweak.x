@@ -27,6 +27,8 @@
 #import <string.h>
 #import <signal.h>
 #import <unistd.h>
+#import <dlfcn.h>
+#import <substrate.h>
 
 #import "GSCommon.h"
 #import "GSConfig.h"
@@ -44,6 +46,45 @@ extern int libSandy_applyProfile(const char *profileName);
 static BOOL gs_isLocationd(void) {
     const char *name = getprogname();
     return name && strcmp(name, "locationd") == 0;
+}
+
+
+// This diagnostic is restricted to CheapShot 1.7.1. Its decrypted executable
+// branches to a dispatch-after(5 seconds) exit(0) callback when either of the
+// two IOSSecuritySuite checks below evaluates to true. Log the native outcome
+// and return false so we can test that exact hypothesis without editing the
+// app, patching libc exit(), or changing location services.
+#pragma mark - CheapShot IOSSecuritySuite diagnostic
+
+typedef bool (*GSISSCheck)(void);
+static GSISSCheck gISSJailbrokenOrig = NULL;
+static GSISSCheck gISSReverseOrig = NULL;
+
+static bool gs_issJailbrokenCheck(void) {
+    bool original = gISSJailbrokenOrig ? gISSJailbrokenOrig() : false;
+    NSLog(@"[GeoShimISS] amIJailbroken original=%d overridden=0", (int)original);
+    return false;
+}
+
+static bool gs_issReverseCheck(void) {
+    bool original = gISSReverseOrig ? gISSReverseOrig() : false;
+    NSLog(@"[GeoShimISS] amIReverseEngineered original=%d overridden=0", (int)original);
+    return false;
+}
+
+static void gs_installCheapshotISSHooks(void) {
+    // Mach-O import underscores are omitted from the runtime dlsym names.
+    void *jb = dlsym(RTLD_DEFAULT, "$s16IOSSecuritySuiteAAC13amIJailbrokenSbyFZ");
+    void *rev = dlsym(RTLD_DEFAULT, "$s16IOSSecuritySuiteAAC20amIReverseEngineeredSbyFZ");
+    NSLog(@"[GeoShimISS] targets jailbreak=%p reverse=%p", jb, rev);
+    if (jb) {
+        MSHookFunction(jb, (void *)gs_issJailbrokenCheck, (void **)&gISSJailbrokenOrig);
+        NSLog(@"[GeoShimISS] jailbreak hook installed (orig=%p)", (void *)gISSJailbrokenOrig);
+    }
+    if (rev) {
+        MSHookFunction(rev, (void *)gs_issReverseCheck, (void **)&gISSReverseOrig);
+        NSLog(@"[GeoShimISS] reverse hook installed (orig=%p)", (void *)gISSReverseOrig);
+    }
 }
 
 #pragma mark - Daemon hook (locationd): CLLocation
@@ -613,6 +654,11 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
             [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
             int rc = atexit(gs_diagNormalExit);
             NSLog(@"[GeoShimExitTrace] armed pid=%d registration=%d", (int)getpid(), rc);
+        }
+
+        if (!isDaemon &&
+            [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+            gs_installCheapshotISSHooks();
         }
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),

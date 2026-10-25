@@ -54,8 +54,12 @@ static BOOL gs_isLocationd(void) {
 // Done as a manual swizzle (not a %hook) so we can invoke the original IMP
 // against a different target.
 static IMP gEncodeWithCoderOrig = NULL;
+// Daemon-only telemetry. Two saturating 8-bit counters are exposed in status.
+static uint32_t gDaemonEncodeCalls = 0;
+static uint32_t gDaemonEncodeSpoofs = 0;
 
 static void gs_encodeWithCoder(id self, SEL _cmd, NSCoder *coder) {
+    __atomic_fetch_add(&gDaemonEncodeCalls, 1, __ATOMIC_RELAXED);
     @try {
         GSLocationFactory *factory = [GSLocationFactory shared];
         if (factory.active && [self isKindOfClass:[CLLocation class]]) {
@@ -68,6 +72,7 @@ static void gs_encodeWithCoder(id self, SEL _cmd, NSCoder *coder) {
                 [factory noteRealLocation:real];
                 CLLocation *fake = [factory spoofedLocationFromReal:real];
                 if (fake && gEncodeWithCoderOrig) {
+                    __atomic_fetch_add(&gDaemonEncodeSpoofs, 1, __ATOMIC_RELAXED);
                     if (GEOSHIM_DEBUG_BUILD) {
                         GSLog(@"locationd: encode %f,%f -> %f,%f",
                               real.coordinate.latitude, real.coordinate.longitude,
@@ -198,6 +203,12 @@ static void gs_answerStatusRequest(CFNotificationCenterRef center, void *observe
         if (cfg.enabled)              state |= GS_STATUS_ENABLED;
         if (gEncodeWithCoderOrig)     state |= GS_STATUS_CL_HOOK;
         if (gVisitEncodeOrig)         state |= GS_STATUS_VISIT_HOOK;
+        uint64_t calls = __atomic_load_n(&gDaemonEncodeCalls, __ATOMIC_RELAXED);
+        uint64_t spoofed = __atomic_load_n(&gDaemonEncodeSpoofs, __ATOMIC_RELAXED);
+        if (calls > GS_STATUS_COUNT_MASK) calls = GS_STATUS_COUNT_MASK;
+        if (spoofed > GS_STATUS_COUNT_MASK) spoofed = GS_STATUS_COUNT_MASK;
+        state |= (calls << GS_STATUS_ENCODE_CALLS_SHIFT);
+        state |= (spoofed << GS_STATUS_ENCODE_SPOOFED_SHIFT);
         // Report the coordinate we are actively serving so the CLI/Settings can
         // assert locationd holds the configured value.
         if (cfg.enabled && CLLocationCoordinate2DIsValid(cfg.coordinate)) {

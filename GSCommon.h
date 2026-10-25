@@ -42,6 +42,11 @@
 #define GS_STATUS_VISIT_HOOK (1ULL << 3)   // CLVisit encodeWithCoder: hook installed
 #define GS_STATUS_FP_SHIFT   16
 #define GS_STATUS_FP_MASK    0xFFFFFFFFULL
+// High sixteen bits track actual daemon encode invocations and successful
+// substitutions (saturated at 255 per counter; zero means never observed).
+#define GS_STATUS_ENCODE_CALLS_SHIFT    48
+#define GS_STATUS_ENCODE_SPOOFED_SHIFT  56
+#define GS_STATUS_COUNT_MASK           0xFFULL
 
 // Stable 32-bit fingerprint of a coordinate, quantized to ~1e-5 deg (~1.1 m).
 // The daemon reports the fingerprint of the coordinate it is serving; the CLI

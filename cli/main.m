@@ -234,6 +234,8 @@ static NSDictionary *statusSnapshot(void) {
         @"enabled": @(enabled),
         @"cl_hook": @(clHook),
         @"visit_hook": @(visitHook),
+        @"encode_calls": @((st >> GS_STATUS_ENCODE_CALLS_SHIFT) & GS_STATUS_COUNT_MASK),
+        @"encode_spoofed": @((st >> GS_STATUS_ENCODE_SPOOFED_SHIFT) & GS_STATUS_COUNT_MASK),
         @"serving": @(serving),
         @"has_coordinate": @(hasCoord),
         @"latitude": @(lat),
@@ -260,6 +262,10 @@ static int commandStatus(NSArray<NSString *> *args) {
         printf("  enabled:   %s\n", (st & GS_STATUS_ENABLED) ? "yes" : "no");
         printf("  cllocation hook: %s\n", (st & GS_STATUS_CL_HOOK) ? "installed" : "MISSING");
         printf("  visit hook:      %s\n", (st & GS_STATUS_VISIT_HOOK) ? "installed" : "missing");
+        printf("  encode calls:    %llu (max 255)\n",
+               (unsigned long long)((st >> GS_STATUS_ENCODE_CALLS_SHIFT) & GS_STATUS_COUNT_MASK));
+        printf("  substitutions:   %llu (max 255)\n",
+               (unsigned long long)((st >> GS_STATUS_ENCODE_SPOOFED_SHIFT) & GS_STATUS_COUNT_MASK));
 
         // Assert locationd is serving the coordinate we configured: compare the
         // fingerprint the daemon reported against the one from the plist.

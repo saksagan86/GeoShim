@@ -1,6 +1,6 @@
 Package: xyz.regulad.geoshim
-Name: GeoShim (No libSandy Diagnostic)
-Version: 0.2.1~diag2
+Name: GeoShim (Daemon Counter Diagnostic)
+Version: 0.2.1~diag3
 Architecture: iphoneos-arm64e
 Description: Diagnostic package; retains locationd spoofing but disables all app-side GeoShim behavior.
 Maintainer: regulad

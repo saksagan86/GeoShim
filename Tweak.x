@@ -623,6 +623,8 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
             return;
         }
 
+        // Pure-injection diagnostic: compile the app fallback out entirely.
+#if !defined(GEOSHIM_DIAG_INERT_APP)
         // App process. Lift the sandbox first so the prefs read below (and the
         // hooks' reads later) can see our plist from inside a sandboxed app;
         // this must precede the first GSConfig read. Harmless if the app's
@@ -651,5 +653,6 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
 
         %init(GSClientHooks);
         GSLog(@"app fallback installed for %@ (enabled=%d)", bundleID, config.enabled);
+#endif
     }
 }

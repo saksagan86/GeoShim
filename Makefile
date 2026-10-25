@@ -12,6 +12,8 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = GeoShim
 GeoShim_FILES = Tweak.x GSConfig.m GSLocationFactory.m
 GeoShim_CFLAGS = -fobjc-arc -Wall
+# Diagnostic build: prevent all application-side work inside GeoShim's ctor.
+GeoShim_CFLAGS += -DGEOSHIM_DIAG_INERT_APP=1
 GeoShim_FRAMEWORKS = CoreLocation Foundation
 # libSandy (roothide fork): the app-side fallback applies a sandbox profile so
 # it can read the prefs plist from inside a sandboxed app. Only the app branch

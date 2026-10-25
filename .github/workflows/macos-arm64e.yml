@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - diagnostics/exit-backtrace-20261026
+      - diagnostics/iossecuritysuite-check-20261026
 
 permissions:
   contents: read

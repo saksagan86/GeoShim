@@ -2,6 +2,9 @@ name: Build GeoShim for iPhone 11 (arm64e)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - diagnostics/inert-app-injection-20261025
 
 permissions:
   contents: read

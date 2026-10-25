@@ -14,6 +14,8 @@ GeoShim_FILES = Tweak.x GSConfig.m GSLocationFactory.m
 GeoShim_CFLAGS = -fobjc-arc -Wall
 # Diagnostic build: prevent all application-side work inside GeoShim's ctor.
 GeoShim_CFLAGS += -DGEOSHIM_DIAG_INERT_APP=1
+# Logos emits app hook functions that are intentionally never initialized.
+GeoShim_CFLAGS += -Wno-unused-function
 GeoShim_FRAMEWORKS = CoreLocation Foundation
 # Pure-injection diagnostic: no app fallback is compiled, so libSandy is
 # deliberately NOT linked. The locationd hook does not depend on libSandy.

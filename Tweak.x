@@ -586,6 +586,14 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
     @autoreleasepool {
         BOOL isDaemon = gs_isLocationd();
 
+#if defined(GEOSHIM_DIAG_INERT_APP)
+        // Diagnostic only. Keep the locationd interception intact, but make
+        // injection into an application a no-op: no preference observers,
+        // sandbox profiles, config reads, or CoreLocation method hooks.
+        // Note: dependent dylibs are still loaded by dyld before %ctor.
+        if (!isDaemon) return;
+#endif
+
         // Non-app processes (the geoshim CLI, or any command-line tool that merely
         // links CoreLocation and so matches the Classes filter) have no main-bundle
         // identifier and nothing to spoof - register nothing and install nothing,

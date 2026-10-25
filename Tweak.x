@@ -534,6 +534,21 @@ static void gs_reconcileManagers(void) {
 
 %end   // %group GSClientHooks
 
+#pragma mark - Diagnostic: passive normal-exit trace
+
+// Cheapshot was observed leaving with RBSProcessExitContext|voluntary.  An
+// atexit handler runs on the same thread during a normal exit(), letting us
+// inspect the call stack without patching libc, stopping the exit, or touching
+// the locationd process.  This will NOT fire for _exit(), SIGKILL, or abort().
+static void gs_diagNormalExit(void) {
+    @autoreleasepool {
+        NSArray<NSString *> *frames = [NSThread callStackSymbols];
+        NSLog(@"[GeoShimExitTrace] atexit pid=%d thread=%@ stack:\n%@",
+              (int)getpid(), [NSThread isMainThread] ? @"main" : @"background",
+              [frames componentsJoinedByString:@"\n"]);
+    }
+}
+
 #pragma mark - Preferences reload
 
 // Snapshot of the last coordinate/enabled the daemon acted on, so we only bounce
@@ -591,6 +606,14 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         // identifier and nothing to spoof - register nothing and install nothing,
         // so they stay completely silent.
         if (!isDaemon && NSBundle.mainBundle.bundleIdentifier.length == 0) return;
+
+        // Only the game under investigation gets an exit handler. All other
+        // apps and locationd follow exactly the normal GeoShim code path.
+        if (!isDaemon &&
+            [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+            int rc = atexit(gs_diagNormalExit);
+            NSLog(@"[GeoShimExitTrace] armed pid=%d registration=%d", (int)getpid(), rc);
+        }
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                         NULL, gs_prefsChanged,

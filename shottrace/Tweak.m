@@ -11,7 +11,7 @@
 #import <string.h>
 
 static BOOL (*st_sendOriginal)(id, SEL, NSData *, NSError **) = NULL;
-static void (*st_frameOriginal)(id, SEL, NSData *, NSInteger) = NULL;
+static void (*st_frameOriginal)(id, SEL, NSData *, uint8_t) = NULL;
 static BOOL st_outboundInstalled = NO;
 static BOOL st_inboundInstalled = NO;
 static CFAbsoluteTime st_started = 0;
@@ -97,7 +97,7 @@ static BOOL st_sendData(id receiver, SEL command, NSData *data, NSError **error)
 // Observe binary frames at the SocketRocket transport boundary, independent of
 // the Swift delegate implementation. The original frame handler always runs first.
 // Binary opcode=2 is defined by RFC 6455; control and text frames are ignored.
-static void st_incomingFrame(id receiver, SEL command, NSData *data, NSInteger opcode) {
+static void st_incomingFrame(id receiver, SEL command, NSData *data, uint8_t opcode) {
     st_frameOriginal(receiver, command, data, opcode);
     if (opcode == 2) st_record(@"IN", data);
 }
@@ -112,7 +112,7 @@ static BOOL st_frameSignatureMatches(Method method) {
     BOOL valid = result && dataType && opType &&
                  strcmp(result, "v") == 0 &&
                  dataType[0] == '@' &&
-                 strchr("qiQI", opType[0]) != NULL;
+                 strcmp(opType, "C") == 0;
     if (result) free(result);
     if (dataType) free(dataType);
     if (opType) free(opType);
@@ -140,8 +140,8 @@ static void st_tryInstall(int remaining) {
         BOOL safe = st_frameSignatureMatches(method);
         if (!st_reportedInboundAvailability && socketClass) {
             st_reportedInboundAvailability = YES;
-            NSLog(@"[ShotTrace] inbound candidate class=1 method=%d safeABI=%d",
-                  method != NULL, safe);
+            NSLog(@"[ShotTrace] inbound candidate class=1 method=%d safeABI=%d signature=%s",
+                  method != NULL, safe, method ? method_getTypeEncoding(method) : "missing");
         }
         if (safe) {
             MSHookMessageEx(socketClass, selector, (IMP)st_incomingFrame,

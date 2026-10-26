@@ -419,14 +419,14 @@ static void gs_swizzleDelegateClass(Class cls) {
 // landed within the last 1.5 intervals (so the app is never fed two fixes for
 // one moment). We call the delegate's ORIGINAL IMP directly, so our own
 // delivery is never mistaken for a real one and never re-substituted.
-static void gs_deliverSynthetic(CLLocationManager *manager) {
+static void gs_deliverSynthetic(CLLocationManager *manager, BOOL force) {
     GSLocationFactory *factory = [GSLocationFactory shared];
     if (!factory.active) return;
     GSConfig *cfg = [GSConfig current];
     if (!cfg.synthesizeUpdates) return;
 
     double interval = cfg.updateInterval > 0 ? cfg.updateInterval : 1.0;
-    if (CFAbsoluteTimeGetCurrent() - gs_lastReal(manager) < 1.5 * interval) return;
+    if (!force && CFAbsoluteTimeGetCurrent() - gs_lastReal(manager) < 1.5 * interval) return;
 
     CLLocation *fake = [factory spoofedLocationFromReal:nil];
     if (!fake || !CLLocationCoordinate2DIsValid(fake.coordinate)) return;
@@ -434,8 +434,12 @@ static void gs_deliverSynthetic(CLLocationManager *manager) {
     id delegate = manager.delegate;
     if (!delegate) return;
     NSArray *locs = @[fake];
+    uint64_t generation = cfg.generation;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Drop stale queued fixes when several new coordinates are saved quickly.
+        GSConfig *latest = [GSConfig current];
+        if (!latest.enabled || latest.generation != generation) return;
         @try {
             Class dc = object_getClass(delegate);
             IMP orig = gs_lookupOrig(gModernOrig, dc);
@@ -471,7 +475,7 @@ static void gs_startTimer(CLLocationManager *manager) {
     dispatch_source_set_event_handler(t, ^{
         @autoreleasepool {
             CLLocationManager *strong = weakManager;
-            if (strong) gs_deliverSynthetic(strong);
+            if (strong) gs_deliverSynthetic(strong, NO);
         }
     });
     objc_setAssociatedObject(manager, kGSTimerKey, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -498,6 +502,30 @@ static void gs_reconcileManagers(void) {
     for (CLLocationManager *m in snapshot) {
         if (active && gs_wantsUpdates(m)) gs_startTimer(m);
         else gs_stopTimer(m);
+    }
+}
+
+// Prefs changes are significant events, not ordinary GPS ticks: push one fresh
+// fix to each actively tracking manager immediately, bypassing the recent-real
+// callback suppression. This keeps rapid coordinate switches from waiting for
+// the game's next periodic location request.
+static void gs_pushCurrentFixToManagers(void) {
+    if (!gClientQueue) return;  // no app-side fallback loaded here
+    GSConfig *cfg = [GSConfig current];
+    if (!cfg.enabled || !cfg.synthesizeUpdates) return;
+
+    NSArray<CLLocationManager *> *snapshot;
+    os_unfair_lock_lock(&gClientLock);
+    snapshot = gManagers.allObjects;
+    os_unfair_lock_unlock(&gClientLock);
+
+    for (CLLocationManager *m in snapshot) {
+        if (!gs_wantsUpdates(m)) continue;
+        __weak CLLocationManager *weakManager = m;
+        dispatch_async(gClientQueue, ^{
+            CLLocationManager *strong = weakManager;
+            if (strong) gs_deliverSynthetic(strong, YES);
+        });
     }
 }
 
@@ -564,7 +592,7 @@ static void gs_reconcileManagers(void) {
             CLLocationManager *manager = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)((interval > 0 ? interval : 1.0) * NSEC_PER_SEC)),
-                           gClientQueue, ^{ gs_deliverSynthetic(manager); });
+                           gClientQueue, ^{ gs_deliverSynthetic(manager, NO); });
         }
     } @catch (NSException *e) {
         GSLog(@"app: requestLocation hook failed: %@", e);
@@ -597,29 +625,31 @@ static void gs_diagNormalExit(void) {
 static int gDaemonPrevEnabled = -1;
 static double gDaemonPrevLat = 1e9, gDaemonPrevLon = 1e9;
 
-// Live re-delivery through encodeWithCoder: reaches third-party clients, but some
-// first-party consumers (Apple Maps) cache a fix from a path that does not
-// re-serialize and so keep showing the old location. Bouncing locationd forces
-// every client to re-register and re-grab, which is the only reliable way to make
-// a coordinate change take hold everywhere. Guarded to real changes so ordinary
-// prefs edits do not thrash the daemon. SIGKILL matches `killall -9 locationd`;
-// launchd relaunches immediately and the fresh instance reads the new prefs.
+// Keep locationd alive on coordinate-only edits: clients can continue streaming
+// and the outbound encoder uses the reloaded config. Restart it only when the
+// master spoofing state toggles, ensuring disabled restores real positions.
 static void gs_restartLocationdIfCoordinateChanged(void) {
     GSConfig *c = [GSConfig current];
-    BOOL changed = (gDaemonPrevEnabled != (int)c.enabled) ||
-                   (c.enabled && CLLocationCoordinate2DIsValid(c.coordinate) &&
-                    (gDaemonPrevLat != c.coordinate.latitude ||
-                     gDaemonPrevLon != c.coordinate.longitude));
+    BOOL enabledChanged = (gDaemonPrevEnabled != (int)c.enabled);
+    BOOL coordChanged = c.enabled && CLLocationCoordinate2DIsValid(c.coordinate) &&
+                        (gDaemonPrevLat != c.coordinate.latitude ||
+                         gDaemonPrevLon != c.coordinate.longitude);
     gDaemonPrevEnabled = (int)c.enabled;
     gDaemonPrevLat = c.coordinate.latitude;
     gDaemonPrevLon = c.coordinate.longitude;
-    if (!changed) return;
 
-    // Synchronous SIGKILL: no dispatch dependency at all. launchd relaunches a
-    // fresh locationd that reads the new prefs, so every client re-registers and
-    // re-grabs. This is the reliable way to make a change take hold everywhere;
-    // guarded above to real coordinate/enabled changes so we do not thrash.
-    GSLog(@"locationd: config changed - SIGKILL self now (launchd relaunches with the new fix)");
+    // New coordinates are consumed live by encodeWithCoder:. Killing locationd
+    // for every map tap breaks active CLLocationManager subscriptions and can
+    // strand clients on a stale fix until they happen to poll again. Restart
+    // only on the global enabled/disabled transition; app-side managers get
+    // an immediate fresh callback on every enabled coordinate change.
+    if (!enabledChanged) {
+        if (coordChanged)
+            GSLog(@"locationd: coordinate changed - live reload (no restart)");
+        return;
+    }
+
+    GSLog(@"locationd: enabled changed - restarting service once");
     kill(getpid(), SIGKILL);
 }
 
@@ -631,6 +661,7 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         // Harmless in locationd (no managers were ever registered there).
         gs_reconcileManagers();
         if (gs_isLocationd()) gs_restartLocationdIfCoordinateChanged();
+        else gs_pushCurrentFixToManagers();
     } @catch (NSException *e) {
         GSLog(@"prefs: reload threw %@", e);
     }

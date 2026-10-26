@@ -135,7 +135,10 @@ __attribute__((constructor))
 static void st_initialize(void) {
     @autoreleasepool {
         NSString *executable = [NSBundle mainBundle].executablePath.lastPathComponent;
-        if (![executable isEqualToString:@"Cheapshot"]) return;
+        NSString *bundle = [NSBundle mainBundle].bundleIdentifier;
+        NSLog(@"[ShotTrace] constructor executable=%@ bundle=%@", executable, bundle);
+        if (![executable isEqualToString:@"Cheapshot"] &&
+            ![bundle isEqualToString:@"co.cheapshot.new"]) return;
         st_started = CFAbsoluteTimeGetCurrent();
         st_tryInstall(15);
     }

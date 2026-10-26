@@ -35,6 +35,8 @@ jobs:
           export THEOS="$RUNNER_TEMP/theos"
           make -C shottrace package
           xcrun lipo -info shottrace/.theos/_/Library/MobileSubstrate/DynamicLibraries/ShotTrace.dylib
+          xcrun otool -L shottrace/.theos/_/Library/MobileSubstrate/DynamicLibraries/ShotTrace.dylib
+          xcrun nm -u shottrace/.theos/_/Library/MobileSubstrate/DynamicLibraries/ShotTrace.dylib
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:

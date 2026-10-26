@@ -7,9 +7,11 @@
 #import <objc/runtime.h>
 #import <substrate.h>
 #import <stdint.h>
+#import <stdlib.h>
+#import <string.h>
 
 static BOOL (*st_sendOriginal)(id, SEL, NSData *, NSError **) = NULL;
-static void (*st_receiveOriginal)(id, SEL, id, NSData *) = NULL;
+static void (*st_frameOriginal)(id, SEL, NSData *, NSInteger) = NULL;
 static BOOL st_outboundInstalled = NO;
 static BOOL st_inboundInstalled = NO;
 static CFAbsoluteTime st_started = 0;
@@ -92,10 +94,32 @@ static BOOL st_sendData(id receiver, SEL command, NSData *data, NSError **error)
     return result;
 }
 
-static void st_receiveData(id receiver, SEL command, id socket, NSData *data) {
-    st_receiveOriginal(receiver, command, socket, data);
-    st_record(@"IN", data);
+// Observe binary frames at the SocketRocket transport boundary, independent of
+// the Swift delegate implementation. The original frame handler always runs first.
+// Binary opcode=2 is defined by RFC 6455; control and text frames are ignored.
+static void st_incomingFrame(id receiver, SEL command, NSData *data, NSInteger opcode) {
+    st_frameOriginal(receiver, command, data, opcode);
+    if (opcode == 2) st_record(@"IN", data);
 }
+
+// This private selector is version-dependent. Confirm its ABI at runtime and
+// refuse to install rather than risk a mismatched hook or a game crash.
+static BOOL st_frameSignatureMatches(Method method) {
+    if (!method || method_getNumberOfArguments(method) != 4) return NO;
+    char *result = method_copyReturnType(method);
+    char *dataType = method_copyArgumentType(method, 2);
+    char *opType = method_copyArgumentType(method, 3);
+    BOOL valid = result && dataType && opType &&
+                 strcmp(result, "v") == 0 &&
+                 dataType[0] == '@' &&
+                 strchr("qiQI", opType[0]) != NULL;
+    if (result) free(result);
+    if (dataType) free(dataType);
+    if (opType) free(opType);
+    return valid;
+}
+
+static BOOL st_reportedInboundAvailability = NO;
 
 static void st_tryInstall(int remaining) {
     if (!st_outboundInstalled) {
@@ -110,13 +134,21 @@ static void st_tryInstall(int remaining) {
     }
 
     if (!st_inboundInstalled) {
-        Class managerClass = objc_getClass("_TtC9Cheapshot13SocketManager");
-        SEL selector = sel_registerName("webSocket:didReceiveMessageWithData:");
-        if (managerClass && class_getInstanceMethod(managerClass, selector)) {
-            MSHookMessageEx(managerClass, selector, (IMP)st_receiveData,
-                            (IMP *)&st_receiveOriginal);
-            st_inboundInstalled = st_receiveOriginal != NULL;
-            NSLog(@"[ShotTrace] inbound installed=%d", st_inboundInstalled);
+        Class socketClass = objc_getClass("SRWebSocket");
+        SEL selector = sel_registerName("_handleFrameWithData:opCode:");
+        Method method = socketClass ? class_getInstanceMethod(socketClass, selector) : NULL;
+        BOOL safe = st_frameSignatureMatches(method);
+        if (!st_reportedInboundAvailability && socketClass) {
+            st_reportedInboundAvailability = YES;
+            NSLog(@"[ShotTrace] inbound candidate class=1 method=%d safeABI=%d",
+                  method != NULL, safe);
+        }
+        if (safe) {
+            MSHookMessageEx(socketClass, selector, (IMP)st_incomingFrame,
+                            (IMP *)&st_frameOriginal);
+            st_inboundInstalled = st_frameOriginal != NULL;
+            NSLog(@"[ShotTrace] inbound installed=%d via SocketRocket binary frames",
+                  st_inboundInstalled);
         }
     }
 

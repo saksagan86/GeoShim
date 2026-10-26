@@ -33,6 +33,17 @@
     kbd { display: grid; place-items: center; background: #2a3c54; color: #dfeaff; border: 1px solid #5b7599; border-radius: 6px; font: bold 17px ui-monospace,monospace; }
     kbd.on { background: #2368c9; border-color: #9ac3ff; }
     #status { white-space: pre-wrap; min-height: 35px; }
+    .route-list { list-style: none; padding: 0; margin: 12px 0; max-height: 160px; overflow-y: auto; }
+    .route-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 7px 0; border-bottom: 1px solid #304258; }
+    .route-list li.done { color: #50dfa9; }
+    .route-list li.active { color: #91beff; font-weight: bold; }
+    .route-list .point { flex: 1; font-family: ui-monospace, Consolas, monospace; }
+    .route-pin { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: #2764d6; border: 2px solid white; color: white; font: bold 12px sans-serif; box-shadow: 0 2px 8px #0008; }
+    .route-pin.reached { background: #15936e; }
+    .hint { padding: 8px; border-radius: 8px; background: #243955; }
+    .switch { display: flex; align-items: center; gap: 8px; }
+    .switch input { accent-color: #4d95ff; }
+    .switch label { margin: 0; }
     .leaflet-container { font-family: system-ui, sans-serif; }
     @media (max-width: 850px) { main { grid-template-columns: 1fr; } #map { min-height: 55vh; } aside { border-left: 0; border-top: 1px solid #344258; } }
   </style>
@@ -52,7 +63,7 @@
           <button id="pause" disabled>Pause</button>
           <button class="danger" id="stop" disabled>Stop</button>
         </div>
-        <p class="small">Click the map to select a starting point before starting. Start activates GeoShim once; subsequent movement uses live coordinate updates.</p>
+        <p class="small">Click the map to select a starting point before starting. Start activates GeoShim once; subsequent movement uses live coordinate updates. Stop first closes Cheapshot, then restores GPS.</p>
         <p id="status" class="small">Idle</p>
       </section>
       <section class="panel">
@@ -62,14 +73,32 @@
           <option value="5">Walking — 5 km/h</option>
           <option value="10">Running — 10 km/h</option>
           <option value="20">Cycling — 20 km/h</option>
+          <option value="60">Driving — 60 km/h</option>
+          <option value="120">Fast — 120 km/h</option>
+          <option value="200">Express — 200 km/h</option>
         </select>
         <label for="speed">Speed: <strong id="speedValue">5.0</strong> km/h</label>
-        <input type="range" id="speed" min="1" max="30" step=".5" value="5">
+        <input type="range" id="speed" min="1" max="300" step="1" value="5">
         <div class="keys" aria-label="WASD keyboard directions">
           <span></span><kbd id="keyw">W</kbd><span></span>
           <kbd id="keya">A</kbd><kbd id="keys">S</kbd><kbd id="keyd">D</kbd>
         </div>
-        <p class="small">Hold W/A/S/D to move. Diagonal movement is normalized. Release keys to stop. The phone receives at most one new fix per second.</p>
+        <p class="small">Hold W/A/S/D to move. Diagonal movement is normalized. Release keys to stop. The phone receives approximately one GPS update per second. Higher speeds may be rejected by some apps.</p>
+      </section>
+      <section class="panel">
+        <h2>Autopilot route</h2>
+        <p class="small hint">Hold <strong>Shift</strong> and click the map to add numbered waypoints. The controller visits them in order at the selected speed.</p>
+        <div class="actions">
+          <button id="follow">Follow pins</button>
+          <button id="clearRoute">Clear pins</button>
+        </div>
+        <ul id="routeList" class="route-list" aria-live="polite"><li>No waypoints. Shift+click the map.</li></ul>
+        <p class="small" id="routeProgress">Route distance: 0 km</p>
+        <div class="switch">
+          <input id="autoStop" type="checkbox" checked>
+          <label for="autoStop">Close Cheapshot, then restore GPS at route end</label>
+        </div>
+        <p class="small">With this checked, route completion force-closes Cheapshot, verifies it is gone, then restores real GPS. If closure fails, spoofing remains enabled. The Stop button follows the same safe order.</p>
       </section>
       <section class="panel">
         <h2>Coordinates</h2>
@@ -86,10 +115,14 @@
       const byId = id => document.getElementById(id);
       const status = byId('status');
       const startBtn = byId('start'), pauseBtn = byId('pause'), stopBtn = byId('stop');
-      let lat = 51.9225, lon = 4.47917, running = false, paused = false;
-      let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = false;
-      let wasMoving = false, heading = -1;
-      const keys = new Set();
+      const followBtn = byId('follow'), clearBtn = byId('clearRoute'), autoStop = byId('autoStop');
+      let lat = 51.9225, lon = 4.47917;
+      let running = false, paused = false, starting = false, stopping = false, autopilot = false;
+      let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = null;
+      let wasMoving = false, heading = -1, routeIndex = 0, routeNotice = '';
+      const keys = new Set(), waypoints = [];
+      const R = 6371000;
+      const rad = x => x * Math.PI / 180;
 
       if (!window.L) {
         status.textContent = 'Map library unavailable. Check internet access.';
@@ -103,16 +136,80 @@
       const marker = L.circleMarker([lat, lon], {
         radius: 10, color: '#ffffff', weight: 3, fillColor: '#2764d6', fillOpacity: 1
       }).addTo(map);
-      marker.bindTooltip('Simulated location', { direction: 'top' });
-      const position = () => {
+      marker.bindTooltip('GeoShim position', { direction: 'top' });
+      const routeLine = L.polyline([], { color: '#48dbab', weight: 3, dashArray: '6,7' }).addTo(map);
+      function distance(a, b) {
+        const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+        const f = Math.sin(dLat / 2) ** 2 +
+          Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+        return 2 * R * Math.atan2(Math.sqrt(f), Math.sqrt(Math.max(0, 1 - f)));
+      }
+      function position() {
         marker.setLatLng([lat, lon]);
         byId('coords').textContent = lat.toFixed(7) + ', ' + lon.toFixed(7);
         byId('heading').textContent = heading < 0 ? 'Direction: stopped' : 'Direction: ' + heading.toFixed(0) + '°';
-      };
+      }
+      function pinIcon(i, done) {
+        return L.divIcon({
+          className: '', iconSize: [25, 25], iconAnchor: [12, 12],
+          html: '<span class="route-pin' + (done ? ' reached' : '') + '">' + (i + 1) + '</span>'
+        });
+      }
+      function addPin(p) {
+        const index = waypoints.length;
+        const point = { lat: p.lat, lon: p.lon };
+        point.marker = L.marker([point.lat, point.lon], {
+          interactive: false, icon: pinIcon(index, false)
+        }).addTo(map);
+        waypoints.push(point);
+        renderRoute();
+      }
+      function renderRoute() {
+        const list = byId('routeList');
+        list.replaceChildren();
+        let remaining = 0, cursor = { lat, lon };
+        const rest = waypoints.slice(routeIndex);
+        for (const p of rest) { remaining += distance(cursor, p); cursor = p; }
+        routeLine.setLatLngs([[lat, lon], ...rest.map(p => [p.lat, p.lon])]);
+        for (let i = 0; i < waypoints.length; i++) {
+          const p = waypoints[i];
+          p.marker.setIcon(pinIcon(i, i < routeIndex));
+          const li = document.createElement('li');
+          if (i < routeIndex) li.className = 'done';
+          else if (i === routeIndex) li.className = 'active';
+          const number = document.createElement('strong');
+          number.textContent = String(i + 1) + '.';
+          const coords = document.createElement('span');
+          coords.className = 'point';
+          coords.textContent = p.lat.toFixed(5) + ', ' + p.lon.toFixed(5);
+          li.append(number, coords);
+          list.append(li);
+        }
+        if (!waypoints.length) {
+          const li = document.createElement('li');
+          li.textContent = 'No waypoints. Shift+click the map.';
+          list.append(li);
+        }
+        const etaMin = (remaining / Math.max(1, speedKmh / 3.6)) / 60;
+        byId('routeProgress').textContent = waypoints.length
+          ? (autopilot ? 'Pin ' + Math.min(routeIndex + 1, waypoints.length) + ' / ' + waypoints.length + ' · ' : '') +
+            (remaining / 1000).toFixed(2) + ' km left · ETA ' + (etaMin < 1 ? '<1' : etaMin.toFixed(0)) + ' min'
+          : 'Route distance: 0 km';
+        followBtn.textContent = autopilot ? 'Cancel route' : 'Follow pins';
+      }
       map.on('click', event => {
-        if (running) return;
-        lat = event.latlng.lat; lon = event.latlng.lng; position();
-        status.textContent = 'Starting coordinate selected.';
+        if (event.originalEvent?.shiftKey) {
+          if (autopilot || waypoints.length >= 100) {
+            status.textContent = 'Cancel the active route first (maximum 100 pins).';
+            return;
+          }
+          addPin(event.latlng);
+          status.textContent = 'Pin ' + waypoints.length + ' added. Shift+click to add another.';
+        } else if (!running && !starting) {
+          lat = event.latlng.lat; lon = event.latlng.lng;
+          position(); renderRoute();
+          status.textContent = 'Starting coordinate selected.';
+        }
       });
       byId('center').onclick = () => map.setView([lat, lon], map.getZoom());
       byId('preset').onchange = e => {
@@ -121,7 +218,8 @@
       };
       function updateSpeed() {
         speedKmh = Number(byId('speed').value);
-        byId('speedValue').textContent = speedKmh.toFixed(1);
+        byId('speedValue').textContent = speedKmh.toFixed(0);
+        renderRoute();
       }
       byId('speed').oninput = updateSpeed;
       async function api(path, data) {
@@ -135,71 +233,140 @@
         return body;
       }
       function controls() {
-        startBtn.disabled = running;
-        stopBtn.disabled = !running;
-        pauseBtn.disabled = !running;
+        startBtn.disabled = running || starting || stopping;
+        stopBtn.disabled = !running || starting || stopping;
+        pauseBtn.disabled = !running || starting || stopping;
         pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+        followBtn.disabled = starting || stopping || (!autopilot && !waypoints.length);
+        clearBtn.disabled = autopilot || stopping || !waypoints.length;
+        autoStop.disabled = autopilot;
+        byId('speed').disabled = autopilot;
+        byId('preset').disabled = autopilot;
+        renderRoute();
       }
-      startBtn.onclick = async () => {
-        startBtn.disabled = true;
+      async function startSession() {
+        if (running) return true;
+        if (starting) return false;
+        starting = true; controls();
         status.textContent = 'Starting GeoShim on iPhone…';
         try {
           await api('/api/start', { lat, lon });
           running = true; paused = false; dirty = true; lastSend = 0;
-          status.textContent = 'Active. Hold WASD to move.';
+          status.textContent = 'Active. Hold WASD or follow pins.';
+          return true;
         } catch (e) {
           status.textContent = 'Start failed: ' + e.message;
+          return false;
+        } finally {
+          starting = false; controls();
+        }
+      }
+      startBtn.onclick = () => { void startSession(); };
+      async function stopSession() {
+        if (!running || stopping) return;
+        stopping = true; keys.clear(); controls();
+        status.textContent = 'Closing Cheapshot, verifying exit, then restoring real GPS…';
+        try {
+          if (inFlight) await inFlight.catch(() => {});
+          await api('/api/stop', {}); // POST, not GET. Game exits BEFORE spoof stops.
+          running = false; autopilot = false; paused = false;
+          dirty = false; heading = -1; wasMoving = false;
+          status.textContent = 'Cheapshot closed; spoofing disabled. The map shows the last simulated point.';
+          position();
+        } catch (e) {
+          status.textContent = 'Stop failed (GPS spoofing retained): ' + e.message;
+          running = true;
+        } finally {
+          stopping = false; controls();
+        }
+      }
+      stopBtn.onclick = () => { void stopSession(); };
+      pauseBtn.onclick = async () => {
+        if (autopilot) {
+          try {
+            const action = paused ? 'resume' : 'pause';
+            const result = await api('/api/route/' + action, {});
+            paused = result.route.state === 'paused';
+            status.textContent = result.route.message;
+          } catch (e) {
+            status.textContent = 'Route pause failed: ' + e.message;
+          }
+        } else {
+          paused = !paused;
+          keys.clear(); dirty = true;
+          status.textContent = paused ? 'Paused at current coordinate.' : 'Resumed.';
         }
         controls();
       };
-      pauseBtn.onclick = () => {
-        paused = !paused;
-        keys.clear();
-        dirty = true;
-        status.textContent = paused ? 'Paused at current coordinate.' : 'Resumed.';
+      clearBtn.onclick = () => {
+        if (autopilot) return;
+        for (const p of waypoints) map.removeLayer(p.marker);
+        waypoints.length = 0;
+        routeIndex = 0;
         controls();
+        status.textContent = 'Pins cleared.';
       };
-      stopBtn.onclick = async () => {
-        running = false; paused = false; keys.clear(); controls();
-        status.textContent = 'Disabling spoofing…';
+      followBtn.onclick = async () => {
+        if (autopilot) {
+          try {
+            const result = await api('/api/route/cancel', {});
+            autopilot = false; paused = false;
+            lat = result.route.lat; lon = result.route.lon;
+            dirty = false; heading = -1; position();
+            status.textContent = result.route.message;
+            controls();
+          } catch (e) {
+            status.textContent = 'Cancel failed: ' + e.message;
+          }
+          return;
+        }
+        if (!waypoints.length) return;
+        if (!await startSession()) return;
+        if (inFlight) await inFlight.catch(() => {});
         try {
-          await api('/api/stop');
-          status.textContent = 'Spoofing disabled on iPhone.';
+          const result = await api('/api/route/start', {
+            lat, lon,
+            points: waypoints.map(p => ({ lat: p.lat, lon: p.lon })),
+            speedKmh, stopOnFinish: autoStop.checked
+          });
+          autopilot = true; paused = false; keys.clear(); dirty = false; routeIndex = 0;
+          status.textContent = result.route.message;
+          controls();
         } catch (e) {
-          status.textContent = 'Stop failed: ' + e.message;
+          status.textContent = 'Route start failed: ' + e.message;
         }
       };
       document.addEventListener('keydown', e => {
         if (e.repeat || e.ctrlKey || e.metaKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
         const k = e.key.toLowerCase();
         if ('wasd'.includes(k) && k.length === 1) {
-          keys.add(k);
+          if (!autopilot) keys.add(k);
           e.preventDefault();
         }
       });
-      document.addEventListener('keyup', e => {
-        const k = e.key.toLowerCase();
-        keys.delete(k);
-      });
+      document.addEventListener('keyup', e => { keys.delete(e.key.toLowerCase()); });
       window.addEventListener('blur', () => { keys.clear(); dirty = true; });
-      async function sendFix(speedMps) {
+      function sendFix(speedMps) {
         if (inFlight) return;
-        inFlight = true;
-        try {
-          await api('/api/move', { lat, lon, speed: speedMps, course: heading });
-          status.textContent = speedMps ? 'Moving. Location updated.' : 'Active. Standing still.';
-        } catch (e) {
-          status.textContent = 'Update failed: ' + e.message;
-          paused = true; controls();
-        } finally {
-          inFlight = false;
-        }
+        const payload = { lat, lon, speed: speedMps, course: speedMps ? heading : -1 };
+        inFlight = api('/api/move', payload)
+          .then(() => {
+            if (!autopilot && !stopping) status.textContent =
+              speedMps ? 'Moving. Location updated.' : 'Active. Standing still.';
+          })
+          .catch(e => {
+            if (!stopping) {
+              status.textContent = 'Update failed: ' + e.message;
+              paused = true; controls();
+            }
+          })
+          .finally(() => { inFlight = null; });
       }
       function animate(now) {
-        const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.05) : 0;
+        const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.1) : 0;
         lastFrame = now;
         let east = 0, north = 0;
-        if (running && !paused) {
+        if (running && !paused && !autopilot && !stopping) {
           north = (keys.has('w') ? 1 : 0) - (keys.has('s') ? 1 : 0);
           east = (keys.has('d') ? 1 : 0) - (keys.has('a') ? 1 : 0);
         }
@@ -207,28 +374,53 @@
         const moving = magnitude > 0;
         if (moving && dt > 0) {
           east /= magnitude; north /= magnitude;
-          const distance = (speedKmh / 3.6) * dt;
-          lat = Math.max(-89.9, Math.min(89.9, lat + north * distance / 111132));
-          lon += east * distance / (111320 * Math.cos(lat * Math.PI / 180));
+          const travelled = (speedKmh / 3.6) * dt;
+          lat = Math.max(-89.9, Math.min(89.9, lat + north * travelled / 111132));
+          lon += east * travelled / (111320 * Math.cos(rad(lat)));
           lon = ((lon + 180) % 360 + 360) % 360 - 180;
           heading = (Math.atan2(east, north) * 180 / Math.PI + 360) % 360;
-          dirty = true;
-          position();
-        } else if (wasMoving) {
-          heading = -1;
-          dirty = true;
-          position();
+          dirty = true; position(); renderRoute();
+        } else if (wasMoving && !autopilot) {
+          heading = -1; dirty = true; position();
         }
         wasMoving = moving;
         for (const k of 'wasd') byId('key' + k).classList.toggle('on', keys.has(k));
-        if (running && dirty && !inFlight && now - lastSend >= 950) {
-          lastSend = now;
-          dirty = false;
-          void sendFix(moving ? speedKmh / 3.6 : 0);
+        if (running && !autopilot && !stopping && dirty && !inFlight && now - lastSend >= 950) {
+          lastSend = now; dirty = false;
+          sendFix(moving ? speedKmh / 3.6 : 0);
         }
         requestAnimationFrame(animate);
       }
+      let lastRouteStatus = '';
+      async function pollRoute() {
+        try {
+          const data = await api('/api/route/status');
+          const r = data.route;
+          if (!r || r.state === 'idle') return;
+          const active = r.state === 'running' || r.state === 'paused' || r.state === 'finishing';
+          const changed = r.state !== lastRouteStatus;
+          lastRouteStatus = r.state;
+          if (!autopilot && !active && !changed) return;
+          if (active && !autopilot && waypoints.length === 0 && r.points) {
+            for (const p of r.points) addPin(p);
+          }
+          if (active || autopilot || changed) {
+            lat = r.lat; lon = r.lon; routeIndex = r.index;
+            running = Boolean(r.spoofEnabled);
+            autopilot = active;
+            paused = r.state === 'paused' || r.state === 'finishing';
+            heading = -1;
+            dirty = false;
+            position(); controls();
+            if (changed || r.state !== 'running') status.textContent = r.message || r.state;
+          }
+        } catch (e) {
+          if (autopilot) status.textContent = 'Autopilot status unavailable: ' + e.message;
+        }
+      }
       position(); controls(); requestAnimationFrame(animate);
+      setInterval(() => { void pollRoute(); }, 900);
+      void pollRoute();
       api('/api/health').then(data => {
         byId('connection').textContent = data.dryRun ? 'DRY RUN · no iPhone' :
           data.configured ? 'SSH configured' : 'SSH not configured';

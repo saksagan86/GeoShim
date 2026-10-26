@@ -70,7 +70,7 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
     GSConfig *c = [self disabledConfig];
     c.enabled = gs_bool(d, @"Enabled", NO);
     c.continuousMode = gs_bool(d, @"ContinuousMode", NO);
-    c.motionSpeedMps = fmax(0.0, fmin(20.0, gs_number(d, @"MotionSpeedMps", 0.0)));
+    c.motionSpeedMps = fmax(0.0, fmin(100.0, gs_number(d, @"MotionSpeedMps", 0.0)));
     c.motionCourseDeg = gs_number(d, @"MotionCourseDeg", -1.0);
     if (!isfinite(c.motionCourseDeg) || c.motionCourseDeg < 0.0 || c.motionCourseDeg >= 360.0)
         c.motionCourseDeg = -1.0;

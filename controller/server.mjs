@@ -1,5 +1,4 @@
-// Local-only browser controller for GeoShim. Node 20+, no npm dependencies.
-// Phone access uses the user's own SSH key; the app never stores passwords.
+// Local-only GeoShim map controller and autopilot server, Node.js 20+.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -12,15 +11,19 @@ const BIN = process.env.GEOSHIM_BIN || 'geoshim';
 const SSH_PORT = Number(process.env.GEOSHIM_SSH_PORT || '22');
 const DRY_RUN = process.env.GEOSHIM_DRY_RUN === '1';
 const PAGE = fileURLToPath(new URL('./index.html', import.meta.url));
+const EARTH_M = 6371000;
+const MAX_SPEED_KMH = 300;
+const MAX_ROUTE_POINTS = 100;
+const GAME_PROCESS = 'Cheapshot';
+const KILLALL_BIN = process.env.GEOSHIM_KILLALL_BIN || '/usr/bin/killall';
 let lastDryFix = null;
 
 if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw Error('Invalid GEOSHIM_PORT');
 if (!Number.isInteger(SSH_PORT) || SSH_PORT < 1 || SSH_PORT > 65535) throw Error('Invalid GEOSHIM_SSH_PORT');
 if (!/^[a-zA-Z0-9_./-]+$/.test(BIN)) throw Error('Invalid GEOSHIM_BIN');
+if (!/^[a-zA-Z0-9_./-]+$/.test(KILLALL_BIN)) throw Error('Invalid GEOSHIM_KILLALL_BIN');
 if (TARGET && !/^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+$/.test(TARGET)) throw Error('Invalid GEOSHIM_SSH_TARGET');
 
-// SSH itself is spawned without a local shell. Each remote argument is quoted
-// separately to avoid interpreting coordinate values as shell syntax.
 function quote(value) {
   return "'" + String(value).replaceAll("'", "'\\''") + "'";
 }
@@ -28,7 +31,10 @@ function quote(value) {
 function execute(command, args = []) {
   if (DRY_RUN) {
     if (command === 'start' || command === 'move') {
-      lastDryFix = { latitude: Number(args[1]), longitude: Number(args[3]), enabled: true, continuous_mode: command === 'move' };
+      lastDryFix = {
+        latitude: Number(args[1]), longitude: Number(args[3]),
+        enabled: true, continuous_mode: command === 'move'
+      };
     }
     if (command === 'stop') lastDryFix = null;
     return Promise.resolve(command === 'status'
@@ -40,8 +46,7 @@ function execute(command, args = []) {
   const sshArgs = ['-p', String(SSH_PORT), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', TARGET, remoteCommand];
   return new Promise((resolve, reject) => {
     const child = spawn('ssh', sshArgs, { shell: false, windowsHide: true });
-    let output = '', errors = '';
-    let timedOut = false;
+    let output = '', errors = '', timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill(); }, 9000);
     child.stdout.on('data', d => { output = (output + d.toString()).slice(-3000); });
     child.stderr.on('data', d => { errors = (errors + d.toString()).slice(-3000); });
@@ -53,18 +58,80 @@ function execute(command, args = []) {
     });
   });
 }
+
+// Serialize GPS writes: a late move must never overwrite a successful stop.
+let commandQueue = Promise.resolve();
+function enqueueTask(task) {
+  const operation = commandQueue.catch(() => {}).then(task);
+  commandQueue = operation;
+  return operation;
+}
+function enqueue(command, args = []) {
+  return enqueueTask(() => execute(command, args));
+}
+
+// The game must be terminated before real GPS is restored. If termination
+// cannot be verified, leave spoofing enabled and report an error.
+function rawSSH(argv) {
+  if (DRY_RUN) return Promise.resolve({ code: argv.includes('-0') ? 1 : 0, stdout: '', stderr: '' });
+  if (!TARGET) return Promise.reject(Error('Set GEOSHIM_SSH_TARGET first'));
+  const remote = argv.map(quote).join(' ');
+  return new Promise((resolve, reject) => {
+    const child = spawn('ssh',
+      ['-p', String(SSH_PORT), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', TARGET, remote],
+      { shell: false, windowsHide: true });
+    let stdout = '', stderr = '', timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, 9000);
+    child.stdout.on('data', v => { stdout = (stdout + v.toString()).slice(-1000); });
+    child.stderr.on('data', v => { stderr = (stderr + v.toString()).slice(-1000); });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (timedOut) reject(Error('Game close verification timed out; GPS spoofing retained'));
+      else resolve({ code, stdout, stderr });
+    });
+  });
+}
+async function closeGameBeforeStop() {
+  const terminate = await rawSSH([KILLALL_BIN, '-9', GAME_PROCESS]);
+  if (terminate.code !== 0 && terminate.code !== 1) {
+    throw Error('Could not terminate Cheapshot: ' + (terminate.stderr || terminate.code));
+  }
+  if (!DRY_RUN) await new Promise(resolve => setTimeout(resolve, 800));
+  const verify = await rawSSH([KILLALL_BIN, '-0', GAME_PROCESS]);
+  if (verify.code === 0) throw Error('Cheapshot still running; GPS spoofing retained');
+  if (verify.code !== 1) throw Error('Could not verify game closure; GPS spoofing retained');
+}
+function stopAfterGameCloses() {
+  return enqueueTask(async () => {
+    await closeGameBeforeStop();
+    return execute('stop');
+  });
+}
+
 function numeric(value, min, max, name) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
     throw Error('Invalid ' + name);
   }
   return value.toFixed(7);
 }
+function coord(lat, lon) {
+  numeric(lat, -90, 90, 'latitude');
+  numeric(lon, -180, 180, 'longitude');
+  return { lat, lon };
+}
+function fixArgs(lat, lon, speed = 0, course = -1) {
+  return ['-x', numeric(lat, -90, 90, 'latitude'),
+          '-y', numeric(lon, -180, 180, 'longitude'),
+          '--speed', numeric(speed, 0, 100, 'speed'),
+          '--course', numeric(course, -1, 360, 'course')];
+}
 async function jsonBody(req) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw Error('Expected JSON body');
   let value = '';
   for await (const part of req) {
     value += part.toString();
-    if (value.length > 2048) throw Error('Request too large');
+    if (value.length > 16000) throw Error('Request too large');
   }
   return JSON.parse(value);
 }
@@ -77,10 +144,117 @@ function respond(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+const rad = d => d * Math.PI / 180;
+const deg = r => r * 180 / Math.PI;
+function distanceMeters(a, b) {
+  const phi1 = rad(a.lat), phi2 = rad(b.lat);
+  const deltaPhi = phi2 - phi1, deltaLon = rad(b.lon - a.lon);
+  const x = Math.sin(deltaPhi / 2) ** 2 +
+    Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLon / 2) ** 2;
+  return 2 * EARTH_M * Math.atan2(Math.sqrt(x), Math.sqrt(Math.max(0, 1 - x)));
+}
+function bearing(a, b) {
+  const aLat = rad(a.lat), bLat = rad(b.lat), delta = rad(b.lon - a.lon);
+  const y = Math.sin(delta) * Math.cos(bLat);
+  const x = Math.cos(aLat) * Math.sin(bLat) -
+    Math.sin(aLat) * Math.cos(bLat) * Math.cos(delta);
+  return (deg(Math.atan2(y, x)) + 360) % 360;
+}
+function pointBetween(a, b, f) {
+  const d = distanceMeters(a, b) / EARTH_M;
+  if (d < 1e-9) return { lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f };
+  const sinD = Math.sin(d);
+  if (Math.abs(sinD) < 1e-10) return { lat: b.lat, lon: b.lon };
+  const A = Math.sin((1 - f) * d) / sinD, B = Math.sin(f * d) / sinD;
+  const p1 = rad(a.lat), p2 = rad(b.lat), l1 = rad(a.lon), l2 = rad(b.lon);
+  const x = A * Math.cos(p1) * Math.cos(l1) + B * Math.cos(p2) * Math.cos(l2);
+  const y = A * Math.cos(p1) * Math.sin(l1) + B * Math.cos(p2) * Math.sin(l2);
+  const z = A * Math.sin(p1) + B * Math.sin(p2);
+  return { lat: deg(Math.atan2(z, Math.hypot(x, y))), lon: deg(Math.atan2(y, x)) };
+}
+
+let route = null;
+let routeTickBusy = false;
+function activeRoute() {
+  return route && ['running', 'paused', 'finishing'].includes(route.state);
+}
+function routeSnapshot() {
+  if (!route) return { state: 'idle' };
+  return {
+    state: route.state, lat: route.lat, lon: route.lon,
+    index: route.index, total: route.points.length, points: route.points,
+    speedKmh: route.speedKmh, stopOnFinish: route.stopOnFinish,
+    spoofEnabled: route.spoofEnabled,
+    message: route.message
+  };
+}
+function stepPosition(r, metres) {
+  let heading = -1;
+  while (metres > 0 && r.index < r.points.length) {
+    const from = { lat: r.lat, lon: r.lon };
+    const target = r.points[r.index];
+    const dist = distanceMeters(from, target);
+    if (dist < 0.01) {
+      r.lat = target.lat;
+      r.lon = target.lon;
+      r.index++;
+      continue;
+    }
+    heading = bearing(from, target);
+    if (dist <= metres) {
+      r.lat = target.lat;
+      r.lon = target.lon;
+      r.index++;
+      metres -= dist;
+    } else {
+      const p = pointBetween(from, target, metres / dist);
+      r.lat = p.lat;
+      r.lon = p.lon;
+      metres = 0;
+    }
+  }
+  return heading;
+}
+async function routeTick() {
+  const r = route;
+  if (routeTickBusy || !r || r.state !== 'running') return;
+  routeTickBusy = true;
+  try {
+    const now = Date.now();
+    const dt = Math.max(0, Math.min((now - r.lastAt) / 1000, 2));
+    r.lastAt = now;
+    const course = stepPosition(r, (r.speedKmh / 3.6) * dt);
+    // State may have changed while waiting for the previous SSH operation.
+    if (r.state !== 'running') return;
+    await enqueue('move', fixArgs(r.lat, r.lon, r.speedKmh / 3.6, course));
+    if (r.state !== 'running') return;
+    if (r.index >= r.points.length) {
+      r.state = 'finishing';
+      r.message = 'All pins reached. Closing Cheapshot before restoring GPS...';
+      await enqueue('move', fixArgs(r.lat, r.lon, 0, -1));
+      if (r.stopOnFinish) {
+        await stopAfterGameCloses();
+        r.spoofEnabled = false;
+        r.message = 'Cheapshot closed; GPS spoofing disabled.';
+      } else {
+        r.message = 'All pins reached; spoofing remains active.';
+      }
+      r.state = 'completed';
+    }
+  } catch (err) {
+    r.state = 'error';
+    r.message = String(err.message || err);
+  } finally {
+    routeTickBusy = false;
+  }
+}
+setInterval(() => { void routeTick(); }, 900);
+
 http.createServer(async (req, res) => {
   try {
     const origin = req.headers.origin;
-    if (origin && origin !== 'http://' + HOST + ':' + PORT && origin !== 'http://localhost:' + PORT) {
+    if (origin && origin !== 'http://' + HOST + ':' + PORT &&
+        origin !== 'http://localhost:' + PORT) {
       return respond(res, 403, { error: 'Origin denied' });
     }
     const path = new URL(req.url || '/', 'http://' + HOST + ':' + PORT).pathname;
@@ -92,23 +266,58 @@ http.createServer(async (req, res) => {
       return respond(res, 200, { dryRun: DRY_RUN, configured: DRY_RUN || Boolean(TARGET) });
     }
     if (req.method === 'GET' && path === '/api/status') {
-      const output = await execute('status', ['--json']);
-      return respond(res, 200, { status: JSON.parse(output) });
+      return respond(res, 200, { status: JSON.parse(await enqueue('status', ['--json'])) });
+    }
+    if (req.method === 'GET' && path === '/api/route/status') {
+      return respond(res, 200, { route: routeSnapshot() });
     }
     if (req.method === 'POST' && path === '/api/stop') {
-      return respond(res, 200, { ok: true, output: await execute('stop') });
+      if (activeRoute()) { route.state = 'cancelled'; route.message = 'Session stopped manually.'; }
+      const output = await stopAfterGameCloses();
+      if (route) route.spoofEnabled = false;
+      return respond(res, 200, { ok: true, output });
+    }
+    if (req.method === 'POST' && path === '/api/route/start') {
+      if (activeRoute()) throw Error('Cancel the active route first');
+      const body = await jsonBody(req);
+      if (!Array.isArray(body.points) || body.points.length < 1 || body.points.length > MAX_ROUTE_POINTS) {
+        throw Error('Route must contain 1 to 100 pins');
+      }
+      if (typeof body.stopOnFinish !== 'boolean') throw Error('Invalid stopOnFinish');
+      const points = body.points.map(p => coord(p.lat, p.lon));
+      numeric(body.speedKmh, 1, MAX_SPEED_KMH, 'route speed');
+      const start = coord(body.lat, body.lon);
+      route = {
+        state: 'running', lat: start.lat, lon: start.lon, index: 0,
+        points, speedKmh: body.speedKmh, stopOnFinish: body.stopOnFinish,
+        spoofEnabled: true, message: 'Following pins...', lastAt: Date.now()
+      };
+      return respond(res, 200, { ok: true, route: routeSnapshot() });
+    }
+    if (req.method === 'POST' && (path === '/api/route/pause' || path === '/api/route/resume' || path === '/api/route/cancel')) {
+      if (!route || !['running', 'paused'].includes(route.state)) throw Error('No pausable/cancellable route');
+      if (path === '/api/route/pause') {
+        route.state = 'paused'; route.message = 'Route paused.';
+        await enqueue('move', fixArgs(route.lat, route.lon, 0, -1));
+      } else if (path === '/api/route/resume') {
+        route.state = 'running'; route.lastAt = Date.now(); route.message = 'Following pins...';
+      } else {
+        route.state = 'cancelled'; route.message = 'Route cancelled; spoofing is still enabled.';
+        await enqueue('move', fixArgs(route.lat, route.lon, 0, -1));
+      }
+      return respond(res, 200, { ok: true, route: routeSnapshot() });
     }
     if (req.method === 'POST' && (path === '/api/start' || path === '/api/move')) {
-      const payload = await jsonBody(req);
-      const args = [
-        '-x', numeric(payload.lat, -90, 90, 'latitude'),
-        '-y', numeric(payload.lon, -180, 180, 'longitude')
-      ];
-      if (path === '/api/move') {
-        args.push('--speed', numeric(payload.speed ?? 0, 0, 20, 'speed'));
-        args.push('--course', numeric(payload.course ?? -1, -1, 360, 'course'));
-      }
-      return respond(res, 200, { ok: true, output: await execute(path === '/api/start' ? 'start' : 'move', args) });
+      if (activeRoute()) throw Error('Autopilot is active; cancel route first');
+      const body = await jsonBody(req);
+      const xy = coord(body.lat, body.lon);
+      const args = path === '/api/start'
+        ? ['-x', numeric(xy.lat, -90, 90, 'latitude'), '-y', numeric(xy.lon, -180, 180, 'longitude')]
+        : fixArgs(xy.lat, xy.lon, body.speed ?? 0, body.course ?? -1);
+      return respond(res, 200, {
+        ok: true,
+        output: await enqueue(path === '/api/start' ? 'start' : 'move', args)
+      });
     }
     return respond(res, 404, { error: 'Not found' });
   } catch (err) {

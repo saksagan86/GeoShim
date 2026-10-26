@@ -193,7 +193,7 @@ static int commandMove(NSArray<NSString *> *args) {
             return 1;
         }
     }
-    if (!haveLat || !haveLon || speed < 0.0 || speed > 20.0 ||
+    if (!haveLat || !haveLon || speed < 0.0 || speed > 100.0 ||
         (course != -1.0 && (course < 0.0 || course >= 360.0)) ||
         !CLLocationCoordinate2DIsValid(CLLocationCoordinate2DMake(lat, lon))) {
         fprintf(stderr, "geoshim: invalid move coordinates/speed/course\n");

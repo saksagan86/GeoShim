@@ -161,13 +161,19 @@
         });
       }
       function addPin(p) {
+        // Leaflet click coordinates use "lng"; route API coordinates use "lon".
+        const point = { lat: Number(p.lat), lon: Number(p.lon ?? p.lng) };
+        if (!Number.isFinite(point.lat) || !Number.isFinite(point.lon)) {
+          status.textContent = 'Cannot add pin: invalid map coordinates.';
+          return false;
+        }
         const index = waypoints.length;
-        const point = { lat: p.lat, lon: p.lon };
         point.marker = L.marker([point.lat, point.lon], {
           interactive: false, icon: pinIcon(index, false)
         }).addTo(map);
         waypoints.push(point);
         renderRoute();
+        return true;
       }
       function renderRoute() {
         const list = byId('routeList');
@@ -221,7 +227,7 @@
             status.textContent = 'Cannot add pins during a route or transition (maximum 100 pins).';
             return;
           }
-          addPin(event.latlng);
+          if (!addPin(event.latlng)) return;
           status.textContent = 'Pin ' + waypoints.length + ' added. ' +
             (pinMode ? 'Click again to add another; use Done adding pins to finish.' : 'Use Add pins to add more.');
         } else if (!running && !starting) {

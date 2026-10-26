@@ -12,6 +12,10 @@
     <array>
       <string>Cheapshot</string>
     </array>
+    <key>Classes</key>
+    <array>
+      <string>SRWebSocket</string>
+    </array>
     <key>Mode</key>
     <string>Any</string>
   </dict>

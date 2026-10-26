@@ -8,6 +8,7 @@ on:
       - diagnostics/iossecuritysuite-check-20261026
       - diagnostics/fast-location-refresh-20261026
       - diagnostics/cheapshot-location-delegate-20261026
+      - diagnostics/cheapshot-accuracy-checker-20261026
 
 permissions:
   contents: read

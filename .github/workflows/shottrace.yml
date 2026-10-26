@@ -1,0 +1,43 @@
+name: Build ShotTrace (read-only)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - diagnostics/shottrace-readonly-20261026
+    paths:
+      - 'shottrace/**'
+      - '.github/workflows/shottrace.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install RootHide Theos and iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid xz
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/roothide/theos.git "$RUNNER_TEMP/theos"
+          mkdir -p "$RUNNER_TEMP/theos/sdks"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" \
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xJf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$RUNNER_TEMP/theos/sdks"
+      - name: Build independent ShotTrace package
+        shell: bash
+        run: |
+          set -euo pipefail
+          export THEOS="$RUNNER_TEMP/theos"
+          make -C shottrace package
+          xcrun lipo -info shottrace/.theos/_/Library/MobileSubstrate/DynamicLibraries/ShotTrace.dylib
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShotTrace-readonly-arm64e
+          path: shottrace/packages/*.deb
+          if-no-files-found: error

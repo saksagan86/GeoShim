@@ -431,8 +431,64 @@ static double gs_metresFromTarget(CLLocation *loc) {
     return [loc distanceFromLocation:targetLoc];
 }
 
+// Experimental CheapShot-only bypass of the client-side big-jump toggle.
+// The class and property relationship was recovered from the app's Swift
+// field descriptors. Only touch a verified, one-byte BOOL ivar; otherwise
+// leave the game unchanged and emit a bounded diagnostic message.
+static id gs_objectIvarNamed(id owner, const char *name) {
+    if (!owner) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(owner), name);
+    if (!ivar) return nil;
+    const char *type = ivar_getTypeEncoding(ivar);
+    return type && type[0] == '@' ? object_getIvar(owner, ivar) : nil;
+}
+
+static void gs_tryDisableBigJumpsCheck(id locationManager) {
+    static unsigned int reportCount = 0;
+    static BOOL reportedSuccess = NO;
+    @try {
+        Class settingsClass = NSClassFromString(@"Cheapshot.SettingsManager");
+        Class configClass = NSClassFromString(@"Cheapshot.RemoteConfigManager");
+        id settings = gs_objectIvarNamed(locationManager, "settingsManager");
+        id remoteConfig = gs_objectIvarNamed(settings, "remoteConfig");
+        if (!settingsClass || !configClass ||
+            ![settings isKindOfClass:settingsClass] ||
+            ![remoteConfig isKindOfClass:configClass]) {
+            if (reportCount++ < 2)
+                NSLog(@"[GeoShimBigJumps] inaccessible chain settings=%@ remote=%@",
+                      settings ? NSStringFromClass([settings class]) : @"nil",
+                      remoteConfig ? NSStringFromClass([remoteConfig class]) : @"nil");
+            return;
+        }
+        Ivar flag = class_getInstanceVariable(configClass, "shouldCheckForBigJumps");
+        const char *type = flag ? ivar_getTypeEncoding(flag) : NULL;
+        if (!flag || !type || (strcmp(type, "B") != 0 && strcmp(type, "c") != 0)) {
+            if (reportCount++ < 2)
+                NSLog(@"[GeoShimBigJumps] safe BOOL ivar not found (type=%s)",
+                      type ? type : "missing");
+            return;
+        }
+        uint8_t *p = (uint8_t *)(__bridge void *)remoteConfig + ivar_getOffset(flag);
+        uint8_t before = *p;
+        if (before != 0 && before != 1) {
+            if (reportCount++ < 2)
+                NSLog(@"[GeoShimBigJumps] unexpected BOOL storage value=%u", before);
+            return;
+        }
+        *p = 0;
+        if (!reportedSuccess || before != 0) {
+            reportedSuccess = YES;
+            NSLog(@"[GeoShimBigJumps] patched shouldCheckForBigJumps %u -> 0", before);
+        }
+    } @catch (NSException *e) {
+        if (reportCount++ < 2)
+            NSLog(@"[GeoShimBigJumps] guarded patch failed: %@", e);
+    }
+}
+
 static void gs_gameLocationObserved(id self, SEL _cmd,
                                     CLLocationManager *manager, NSArray *locations) {
+    gs_tryDisableBigJumpsCheck(self);
     @try {
         CLLocation *loc = [locations isKindOfClass:[NSArray class]] ? locations.lastObject : nil;
         if ([loc isKindOfClass:[CLLocation class]]) {

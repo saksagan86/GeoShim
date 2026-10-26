@@ -1,8 +1,8 @@
 Package: xyz.regulad.shottrace
 Name: ShotTrace (read-only)
-Version: 0.1.9
+Version: 0.2.0
 Architecture: iphoneos-arm64e
-Description: Time-limited metadata-only read-only Cheapshot WebSocket nested shape diagnostic
+Description: Time-limited bounded read-only Cheapshot protocol diagnostic
 Maintainer: regulad
 Author: regulad
 Section: Tweaks

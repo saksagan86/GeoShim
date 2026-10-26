@@ -450,6 +450,22 @@ static id gs_objectIvarNamed(id owner, const char *name) {
             id val = object_getIvar(owner, ivar);
             if (val) return val;
         }
+        // The iOS 15.5 Swift runtime exposes these verified object fields
+        // through ObjC ivars with an EMPTY type encoding. Their names, byte
+        // offsets and actual classes were confirmed by the live 1.7.1 log.
+        // Never apply this fallback to arbitrary fields or game versions.
+        ptrdiff_t offset = ivar_getOffset(ivar);
+        BOOL knownReference = type && type[0] == '\0' &&
+            ((cls == NSClassFromString(@"Cheapshot.LocationManager") &&
+              strcmp(name, "settingsManager") == 0 && offset == 8) ||
+             (cls == NSClassFromString(@"Cheapshot.SettingsManager") &&
+              strcmp(name, "remoteConfig") == 0 && offset == 24));
+        if (knownReference && offset >= 0 &&
+            (size_t)offset + sizeof(void *) <= class_getInstanceSize(cls)) {
+            void *raw = NULL;
+            memcpy(&raw, (const uint8_t *)(__bridge void *)owner + offset, sizeof(raw));
+            if (raw && (((uintptr_t)raw & 7u) == 0)) return (__bridge id)raw;
+        }
     }
     // Swift NSObject subclasses sometimes keep backing ivars private but remain
     // key-value compliant. Guard against unrecognized selectors and exceptions.
@@ -499,8 +515,8 @@ static void gs_tryDisableBigJumpsCheck(id locationManager) {
         id settings = gs_objectIvarNamed(locationManager, "settingsManager");
         id remoteConfig = gs_objectIvarNamed(settings, "remoteConfig");
         if (!settingsClass || !configClass ||
-            ![settings isKindOfClass:settingsClass] ||
-            ![remoteConfig isKindOfClass:configClass]) {
+            !settings || object_getClass(settings) != settingsClass ||
+            !remoteConfig || object_getClass(remoteConfig) != configClass) {
             if (reportCount++ < 2)
                 NSLog(@"[GeoShimBigJumps] inaccessible chain settings=%@ remote=%@",
                       settings ? NSStringFromClass([settings class]) : @"nil",
@@ -509,7 +525,11 @@ static void gs_tryDisableBigJumpsCheck(id locationManager) {
         }
         Ivar flag = class_getInstanceVariable(configClass, "shouldCheckForBigJumps");
         const char *type = flag ? ivar_getTypeEncoding(flag) : NULL;
-        if (!flag || !type || (strcmp(type, "B") != 0 && strcmp(type, "c") != 0)) {
+        BOOL objcBool = type && (strcmp(type, "B") == 0 || strcmp(type, "c") == 0);
+        BOOL swiftBool = flag && type && type[0] == '\0' &&
+            ivar_getOffset(flag) == 88 &&
+            class_getInstanceSize(configClass) >= 89;
+        if (!flag || (!objcBool && !swiftBool)) {
             // KVC is safe only when the class actually implements both methods
             // and the boolean key can be read. Otherwise fail open.
             if (class_getInstanceMethod(configClass, @selector(valueForKey:)) &&

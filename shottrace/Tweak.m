@@ -74,104 +74,189 @@ static NSString *st_fieldSummary(NSData *data) {
     return result;
 }
 
-// Summarize one embedded protobuf field without logging its raw values.
-// In Cheapshot's inbound fire response, the top-level field is 14.
-static NSData *st_embeddedField(NSData *data, uint64_t wantedField) {
+// Unified read-only protocol observer. Classifications are hypotheses based on
+// top-level protobuf tags, never game-side mutations or protocol replacements.
+// Raw strings, identifiers, coordinates and binary payloads are never logged.
+enum {
+    STTag13 = 1u << 0, STTag14 = 1u << 1, STTag18 = 1u << 2,
+    STTag21 = 1u << 3, STTag23 = 1u << 4, STTag41 = 1u << 5,
+    STTag43 = 1u << 6, STTag15 = 1u << 7, STTag104 = 1u << 8,
+    STTag114 = 1u << 9
+};
+
+typedef NS_ENUM(NSUInteger, STEvent) {
+    STEventOutFire = 0, STEventInFire,
+    STEventOutCombined, STEventOut104, STEventOut114,
+    STEventIn23, STEventIn18, STEventIn41, STEventIn21,
+    STEventIn43, STEventIn15, STEventOtherIn, STEventOtherOut,
+    STEventCount
+};
+static volatile uint32_t st_eventCounts[STEventCount] = {0};
+
+static uint32_t st_fieldBits(NSData *data) {
     const uint8_t *bytes = (const uint8_t *)data.bytes;
     NSUInteger length = data.length;
+    NSUInteger offset = 0;
+    uint32_t flags = 0;
+    NSUInteger seen = 0;
+    while (offset < length && seen++ < 256) {
+        uint64_t key = 0, value = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) break;
+        uint64_t field = key >> 3;
+        uint64_t wire = key & 7;
+        if (!field || field > 65535) break;
+        switch (field) {
+            case 13: flags |= STTag13; break;
+            case 14: flags |= STTag14; break;
+            case 18: flags |= STTag18; break;
+            case 21: flags |= STTag21; break;
+            case 23: flags |= STTag23; break;
+            case 41: flags |= STTag41; break;
+            case 43: flags |= STTag43; break;
+            case 15: flags |= STTag15; break;
+            case 104: flags |= STTag104; break;
+            case 114: flags |= STTag114; break;
+            default: break;
+        }
+        if (wire == 0) {
+            if (!st_readVarint(bytes, length, &offset, &value)) break;
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger count = (wire == 1) ? 8 : 4;
+            if (count > length - offset) break;
+            offset += count;
+        } else if (wire == 2) {
+            if (!st_readVarint(bytes, length, &offset, &value)) break;
+            if (value > (uint64_t)(length - offset)) break;
+            offset += (NSUInteger)value;
+        } else {
+            break;
+        }
+    }
+    return flags;
+}
+
+// A bounded, three-level decoder. Strings/binary subfields are only displayed
+// by length. Small varints are displayed only in inbound fire result messages,
+// as candidate gameplay values, never as confirmed damage numbers.
+static NSString *st_protoTree(const uint8_t *bytes, NSUInteger length,
+                               NSUInteger depth, BOOL showSmallNumbers) {
+    if (!bytes || !length || length > 4096) return @"omitted";
     NSUInteger offset = 0;
     NSUInteger fields = 0;
-    while (offset < length && fields++ < 128) {
-        uint64_t key = 0;
-        if (!st_readVarint(bytes, length, &offset, &key)) break;
+    NSMutableString *out = [NSMutableString string];
+    while (offset < length && fields < 24 && out.length < 900) {
+        uint64_t key = 0, value = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) return @"unrecognized";
         uint64_t field = key >> 3;
         uint64_t wire = key & 7;
-        if (field == 0 || field > 65535) break;
+        if (!field || field > 65535) return @"unrecognized";
+        if (fields++) [out appendString:@","];
         if (wire == 0) {
-            uint64_t ignored = 0;
-            if (!st_readVarint(bytes, length, &offset, &ignored)) break;
-        } else if (wire == 1 || wire == 5) {
-            NSUInteger count = wire == 1 ? 8 : 4;
-            if (length - offset < count) break;
-            offset += count;
-        } else if (wire == 2) {
-            uint64_t byteCount = 0;
-            if (!st_readVarint(bytes, length, &offset, &byteCount)) break;
-            if (byteCount > (uint64_t)(length - offset)) break;
-            if (field == wantedField && byteCount <= 4096) {
-                return [data subdataWithRange:NSMakeRange(offset, (NSUInteger)byteCount)];
+            if (!st_readVarint(bytes, length, &offset, &value)) return @"unrecognized";
+            if (showSmallNumbers && value <= 1000000) {
+                [out appendFormat:@"%llu:v(%llu)", (unsigned long long)field,
+                       (unsigned long long)value];
+            } else {
+                [out appendFormat:@"%llu:v", (unsigned long long)field];
             }
-            offset += (NSUInteger)byteCount;
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger count = (wire == 1) ? 8 : 4;
+            if (count > length - offset) return @"unrecognized";
+            offset += count;
+            [out appendFormat:@"%llu:f%lu", (unsigned long long)field,
+                   (unsigned long)count];
+        } else if (wire == 2) {
+            if (!st_readVarint(bytes, length, &offset, &value)) return @"unrecognized";
+            if (value > (uint64_t)(length - offset)) return @"unrecognized";
+            NSString *sub = nil;
+            if (depth && value && value <= 1024) {
+                sub = st_protoTree(bytes + offset, (NSUInteger)value, depth - 1,
+                                   showSmallNumbers);
+                if ([sub isEqualToString:@"unrecognized"] ||
+                    [sub isEqualToString:@"omitted"]) sub = nil;
+            }
+            if (sub) {
+                [out appendFormat:@"%llu:{%@}", (unsigned long long)field, sub];
+            } else {
+                [out appendFormat:@"%llu:b(%llu)", (unsigned long long)field,
+                       (unsigned long long)value];
+            }
+            offset += (NSUInteger)value;
         } else {
-            break;
+            return @"unrecognized";
         }
     }
-    return nil;
+    if (offset < length) [out appendString:@",more"];
+    return out;
 }
 
-static NSString *st_childShapes(NSData *data) {
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    NSUInteger length = data.length;
-    NSUInteger offset = 0;
-    NSUInteger examined = 0;
-    NSUInteger children = 0;
-    NSMutableString *output = [NSMutableString string];
-    while (offset < length && examined++ < 32 && children < 8) {
-        uint64_t key = 0;
-        if (!st_readVarint(bytes, length, &offset, &key)) break;
-        uint64_t field = key >> 3;
-        uint64_t wire = key & 7;
-        if (field == 0 || field > 65535) break;
-        if (wire == 0) {
-            uint64_t ignored = 0;
-            if (!st_readVarint(bytes, length, &offset, &ignored)) break;
-        } else if (wire == 1 || wire == 5) {
-            NSUInteger count = wire == 1 ? 8 : 4;
-            if (length - offset < count) break;
-            offset += count;
-        } else if (wire == 2) {
-            uint64_t byteCount = 0;
-            if (!st_readVarint(bytes, length, &offset, &byteCount)) break;
-            if (byteCount > (uint64_t)(length - offset)) break;
-            if (byteCount > 0 && byteCount <= 512) {
-                NSData *candidate = [data subdataWithRange:
-                       NSMakeRange(offset, (NSUInteger)byteCount)];
-                NSString *shape = st_fieldSummary(candidate);
-                if (![shape isEqualToString:@"unrecognized"]) {
-                    if (children) [output appendString:@";"];
-                    [output appendFormat:@"%llu:{%@}",
-                           (unsigned long long)field, shape];
-                    children++;
-                }
-            }
-            offset += (NSUInteger)byteCount;
-        } else {
-            break;
-        }
+static STEvent st_eventKind(BOOL inbound, uint32_t tags) {
+    if (!inbound) {
+        if (tags & STTag18) return STEventOutCombined;
+        if (tags & STTag104) return STEventOut104;
+        if (tags & STTag114) return STEventOut114;
+        if (tags & STTag13) return STEventOutFire;
+        return STEventOtherOut;
     }
-    return children ? output : @"none";
+    if (tags & STTag14) return STEventInFire;
+    if (tags & STTag23) return STEventIn23;
+    if (tags & STTag18) return STEventIn18;
+    if (tags & STTag43) return STEventIn43;
+    if (tags & STTag21) return STEventIn21;
+    if (tags & STTag41) return STEventIn41;
+    if (tags & STTag15) return STEventIn15;
+    return STEventOtherIn;
 }
 
-static volatile uint32_t st_fireShapeCount = 0;
+static NSString *st_eventLabel(STEvent kind) {
+    switch (kind) {
+        case STEventOutFire: return @"out-fire-candidate";
+        case STEventInFire: return @"in-fire-result-candidate";
+        case STEventOutCombined: return @"out-combined-action";
+        case STEventOut104: return @"out-field104";
+        case STEventOut114: return @"out-field114";
+        case STEventIn23: return @"in-field23-inventory-candidate";
+        case STEventIn18: return @"in-field18";
+        case STEventIn41: return @"in-field41-state-candidate";
+        case STEventIn21: return @"in-field21-bee-candidate";
+        case STEventIn43: return @"in-field43";
+        case STEventIn15: return @"in-field15";
+        case STEventOtherIn: return @"in-other-sample";
+        case STEventOtherOut: return @"out-other-sample";
+        default: return @"unknown";
+    }
+}
+
+static BOOL st_shouldLog(STEvent kind, uint32_t count) {
+    if (kind == STEventOutFire || kind == STEventInFire) return count <= 120;
+    if (kind == STEventIn41) return count <= 8 || count % 10 == 0;
+    if (kind == STEventIn21) return count <= 6 || count % 20 == 0;
+    if (kind == STEventOtherIn) return count <= 4 || count % 250 == 0;
+    if (kind == STEventOtherOut) return count <= 8 || count % 100 == 0;
+    if (kind == STEventIn15) return count <= 8;
+    return count <= 50;
+}
 
 static void st_record(NSString *direction, NSData *data) {
     @try {
         if (![data isKindOfClass:[NSData class]]) return;
         CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - st_started;
         if (elapsed > 600.0 || data.length == 0 || data.length > 65536) return;
-        NSLog(@"[ShotTrace] %@ bytes=%lu fields=%@", direction,
-              (unsigned long)data.length, st_fieldSummary(data));
-        if ([direction isEqualToString:@"IN"]) {
-            NSData *fire = st_embeddedField(data, 14);
-            if (fire && __sync_fetch_and_add(&st_fireShapeCount, 1) < 24) {
-                NSLog(@"[ShotTraceFire] IN14 bytes=%lu fields=%@ children=%@",
-                      (unsigned long)fire.length, st_fieldSummary(fire),
-                      st_childShapes(fire));
-            }
-        }
+
+        BOOL inbound = [direction isEqualToString:@"IN"];
+        STEvent kind = st_eventKind(inbound, st_fieldBits(data));
+        uint32_t count = __sync_add_and_fetch(&st_eventCounts[kind], 1);
+        if (!st_shouldLog(kind, count)) return;
+
+        BOOL showSmall = (kind == STEventInFire);
+        NSString *tree = st_protoTree((const uint8_t *)data.bytes, data.length,
+                                      3, showSmall);
+        NSLog(@"[ShotTraceSuite] %@ #%u bytes=%lu top=%@ tree=%@",
+              st_eventLabel(kind), count, (unsigned long)data.length,
+              st_fieldSummary(data), tree);
     } @catch (NSException *exception) {
         (void)exception;
-        // Diagnostic failure must never interrupt the game.
+        // Never interrupt game processing due to diagnostic failure.
     }
 }
 

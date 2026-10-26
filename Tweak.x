@@ -510,8 +510,31 @@ static void gs_tryDisableBigJumpsCheck(id locationManager) {
         Ivar flag = class_getInstanceVariable(configClass, "shouldCheckForBigJumps");
         const char *type = flag ? ivar_getTypeEncoding(flag) : NULL;
         if (!flag || !type || (strcmp(type, "B") != 0 && strcmp(type, "c") != 0)) {
+            // KVC is safe only when the class actually implements both methods
+            // and the boolean key can be read. Otherwise fail open.
+            if (class_getInstanceMethod(configClass, @selector(valueForKey:)) &&
+                class_getInstanceMethod(configClass, @selector(setValue:forKey:))) {
+                @try {
+                    id before = [remoteConfig valueForKey:@"shouldCheckForBigJumps"];
+                    if ([before isKindOfClass:[NSNumber class]]) {
+                        [remoteConfig setValue:@NO forKey:@"shouldCheckForBigJumps"];
+                        id after = [remoteConfig valueForKey:@"shouldCheckForBigJumps"];
+                        if ([after isKindOfClass:[NSNumber class]] && ![after boolValue]) {
+                            if (!reportedSuccess || [before boolValue]) {
+                                reportedSuccess = YES;
+                                NSLog(@"[GeoShimBigJumps] KVC patched shouldCheckForBigJumps %d -> 0",
+                                      [before boolValue]);
+                            }
+                            return;
+                        }
+                    }
+                } @catch (NSException *e) {
+                    if (reportCount++ < 2)
+                        NSLog(@"[GeoShimBigJumps] KVC flag access failed: %@", e);
+                }
+            }
             if (reportCount++ < 2)
-                NSLog(@"[GeoShimBigJumps] safe BOOL ivar not found (type=%s)",
+                NSLog(@"[GeoShimBigJumps] safe BOOL ivar/KVC not available (type=%s)",
                       type ? type : "missing");
             return;
         }

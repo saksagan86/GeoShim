@@ -18,7 +18,9 @@
     .panel { border: 1px solid #344258; background: #19273a; border-radius: 14px; padding: 15px; margin-bottom: 18px; }
     h2 { font-size: 15px; margin: 0 0 13px; }
     label { display: block; color: #b9c8dd; font-size: 13px; margin-bottom: 9px; }
-    button, select { background: #304767; color: #f5f8ff; border: 1px solid #516a8c; padding: 10px 12px; border-radius: 9px; font: inherit; cursor: pointer; }
+    button, select, input[type=text] { background: #304767; color: #f5f8ff; border: 1px solid #516a8c; padding: 10px 12px; border-radius: 9px; font: inherit; }
+    button { cursor: pointer; }
+    input[type=text] { width: 100%; margin-bottom: 10px; }
     button:hover:not(:disabled) { background: #3c587c; }
     button:disabled { opacity: .45; cursor: not-allowed; }
     button.primary { background: #2764d6; border-color: #4684f5; }
@@ -38,6 +40,7 @@
     .route-list li.done { color: #50dfa9; }
     .route-list li.active { color: #91beff; font-weight: bold; }
     .route-list .point { flex: 1; font-family: ui-monospace, Consolas, monospace; }
+    .route-list button.remove-pin { flex: 0 0 auto; padding: 2px 8px; font-weight: bold; }
     .route-pin { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: #2764d6; border: 2px solid white; color: white; font: bold 12px sans-serif; box-shadow: 0 2px 8px #0008; }
     .route-pin.reached { background: #15936e; }
     .hint { padding: 8px; border-radius: 8px; background: #243955; }
@@ -94,9 +97,19 @@
         <div class="actions">
           <button id="pinMode" aria-pressed="false">Add pins</button>
           <button id="follow">Follow pins</button>
+          <button id="undoPin">Undo last</button>
           <button id="clearRoute">Clear pins</button>
         </div>
         <ul id="routeList" class="route-list" aria-live="polite"><li>No waypoints. Use Add pins, then click the map.</li></ul>
+        <label for="routeName">Route name</label>
+        <input type="text" id="routeName" maxlength="60" placeholder="e.g. Monument tour" autocomplete="off">
+        <div class="actions">
+          <button id="saveRoute">Save route</button>
+          <button id="loadRoute">Load selected</button>
+        </div>
+        <label for="savedRoutes">Saved routes (this browser)</label>
+        <select id="savedRoutes"><option value="">Select a saved route…</option></select>
+        <p class="small">Your named routes are saved locally in this browser, not on the iPhone. Loading a route does not activate GPS spoofing.</p>
         <p class="small" id="routeProgress">Route distance: 0 km</p>
         <div class="switch">
           <input id="autoStop" type="checkbox" checked>
@@ -121,6 +134,10 @@
       const status = byId('status');
       const startBtn = byId('start'), pauseBtn = byId('pause'), stopBtn = byId('stop');
       const pinBtn = byId('pinMode'), followBtn = byId('follow'), clearBtn = byId('clearRoute'), autoStop = byId('autoStop');
+      const undoBtn = byId('undoPin'), saveRouteBtn = byId('saveRoute'), loadRouteBtn = byId('loadRoute');
+      const savedRoutes = byId('savedRoutes');
+      const ROUTES_KEY = 'geoshim.savedRoutes.v1';
+      const DRAFT_KEY = 'geoshim.routeDraft.v1';
       let lat = 51.9225, lon = 4.47917;
       let running = false, paused = false, starting = false, stopping = false, autopilot = false, finishing = false;
       let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = null;
@@ -172,7 +189,7 @@
           interactive: false, icon: pinIcon(index, false)
         }).addTo(map);
         waypoints.push(point);
-        renderRoute();
+        controls();
         return true;
       }
       function renderRoute() {
@@ -193,7 +210,15 @@
           const coords = document.createElement('span');
           coords.className = 'point';
           coords.textContent = p.lat.toFixed(5) + ', ' + p.lon.toFixed(5);
-          li.append(number, coords);
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'remove-pin';
+          remove.textContent = '×';
+          remove.title = 'Remove pin ' + (i + 1);
+          remove.setAttribute('aria-label', 'Remove pin ' + (i + 1));
+          remove.disabled = autopilot || starting || stopping || finishing;
+          remove.onclick = () => removePin(i);
+          li.append(number, coords, remove);
           list.append(li);
         }
         if (!waypoints.length) {
@@ -208,6 +233,138 @@
           : 'Route distance: 0 km';
         followBtn.textContent = autopilot ? 'Cancel route' : 'Follow pins';
       }
+      function editableRoute() {
+        return !autopilot && !starting && !stopping && !finishing;
+      }
+      function currentDraft() {
+        return {
+          start: { lat, lon },
+          points: waypoints.map(p => ({ lat: p.lat, lon: p.lon })),
+          speedKmh, stopOnFinish: autoStop.checked
+        };
+      }
+      function rememberDraft() {
+        try {
+          localStorage.setItem(DRAFT_KEY, JSON.stringify(currentDraft()));
+        } catch { /* Browser storage may be disabled. */ }
+      }
+      function isCoordinate(p) {
+        return p && typeof p.lat === 'number' && typeof p.lon === 'number' &&
+          Number.isFinite(p.lat) && Number.isFinite(p.lon) &&
+          Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180;
+      }
+      function isStoredRoute(r) {
+        return r && isCoordinate(r.start) && Array.isArray(r.points) &&
+          r.points.length <= 100 && r.points.every(isCoordinate) &&
+          Number.isFinite(r.speedKmh) && r.speedKmh >= 1 && r.speedKmh <= 300 &&
+          typeof r.stopOnFinish === 'boolean';
+      }
+      function clearPins() {
+        for (const p of waypoints) map.removeLayer(p.marker);
+        waypoints.length = 0;
+        routeIndex = 0;
+        controls();
+      }
+      function removePin(index) {
+        if (!editableRoute() || index < 0 || index >= waypoints.length) return;
+        map.removeLayer(waypoints[index].marker);
+        waypoints.splice(index, 1);
+        controls();
+        rememberDraft();
+        status.textContent = 'Removed pin ' + (index + 1) + '.';
+      }
+      undoBtn.onclick = () => {
+        if (!editableRoute() || !waypoints.length) return;
+        removePin(waypoints.length - 1);
+      };
+      function readSavedRoutes() {
+        try {
+          const entries = JSON.parse(localStorage.getItem(ROUTES_KEY) || '[]');
+          return Array.isArray(entries)
+            ? entries.filter(r => r && typeof r.name === 'string' && isStoredRoute(r)).slice(0, 50)
+            : [];
+        } catch {
+          return [];
+        }
+      }
+      function refreshSavedRoutes(selected = '') {
+        savedRoutes.replaceChildren();
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Select a saved route…';
+        savedRoutes.append(placeholder);
+        for (const r of readSavedRoutes()) {
+          const option = document.createElement('option');
+          option.value = r.name;
+          option.textContent = r.name + ' (' + r.points.length + ' pins)';
+          savedRoutes.append(option);
+        }
+        savedRoutes.value = selected;
+        controls();
+      }
+      saveRouteBtn.onclick = () => {
+        if (!editableRoute() || !waypoints.length) return;
+        const name = byId('routeName').value.trim();
+        if (!name) {
+          status.textContent = 'Enter a route name first.';
+          return;
+        }
+        const routes = readSavedRoutes();
+        const existing = routes.findIndex(r => r.name.toLowerCase() === name.toLowerCase());
+        if (existing >= 0 && !window.confirm('Overwrite saved route "' + routes[existing].name + '"?')) return;
+        if (existing < 0 && routes.length >= 50) {
+          status.textContent = 'Saved route limit reached (50).';
+          return;
+        }
+        const saved = { name, ...currentDraft(), savedAt: new Date().toISOString() };
+        if (existing >= 0) routes.splice(existing, 1, saved);
+        else routes.push(saved);
+        try {
+          localStorage.setItem(ROUTES_KEY, JSON.stringify(routes));
+          refreshSavedRoutes(name);
+          status.textContent = 'Saved "' + name + '" locally with ' + waypoints.length + ' pins.';
+        } catch (e) {
+          status.textContent = 'Could not save route: ' + e.message;
+        }
+      };
+      loadRouteBtn.onclick = () => {
+        if (!editableRoute() || running) {
+          status.textContent = 'Stop the current session before loading a starting point.';
+          return;
+        }
+        const selected = readSavedRoutes().find(r => r.name === savedRoutes.value);
+        if (!selected) {
+          status.textContent = 'Select a saved route first.';
+          return;
+        }
+        clearPins();
+        lat = selected.start.lat; lon = selected.start.lon;
+        byId('routeName').value = selected.name;
+        byId('speed').value = selected.speedKmh;
+        speedKmh = selected.speedKmh;
+        byId('speedValue').textContent = speedKmh.toFixed(0);
+        autoStop.checked = selected.stopOnFinish;
+        setPinMode(false);
+        for (const p of selected.points) addPin(p);
+        position(); map.setView([lat, lon], map.getZoom());
+        controls(); rememberDraft();
+        status.textContent = 'Loaded "' + selected.name + '". Press Start or Follow pins when ready.';
+      };
+      savedRoutes.onchange = () => controls();
+      function restoreDraft() {
+        try {
+          const draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+          if (!isStoredRoute(draft)) return;
+          lat = draft.start.lat; lon = draft.start.lon;
+          byId('speed').value = draft.speedKmh;
+          speedKmh = draft.speedKmh;
+          byId('speedValue').textContent = speedKmh.toFixed(0);
+          autoStop.checked = draft.stopOnFinish;
+          for (const p of draft.points) addPin(p);
+          map.setView([lat, lon], map.getZoom());
+        } catch { /* Ignore invalid or unavailable saved drafts. */ }
+      }
+      autoStop.onchange = rememberDraft;
       function setPinMode(enabled) {
         pinMode = Boolean(enabled);
         byId('map').classList.toggle('pin-mode', pinMode);
@@ -228,11 +385,12 @@
             return;
           }
           if (!addPin(event.latlng)) return;
+          rememberDraft();
           status.textContent = 'Pin ' + waypoints.length + ' added. ' +
             (pinMode ? 'Click again to add another; use Done adding pins to finish.' : 'Use Add pins to add more.');
         } else if (!running && !starting) {
           lat = event.latlng.lat; lon = event.latlng.lng;
-          position(); renderRoute();
+          position(); renderRoute(); rememberDraft();
           status.textContent = 'Starting coordinate selected.';
         }
       });
@@ -244,7 +402,7 @@
       function updateSpeed() {
         speedKmh = Number(byId('speed').value);
         byId('speedValue').textContent = speedKmh.toFixed(0);
-        renderRoute();
+        renderRoute(); rememberDraft();
       }
       byId('speed').oninput = updateSpeed;
       async function api(path, data) {
@@ -265,7 +423,11 @@
         followBtn.disabled = starting || stopping || finishing || (!autopilot && !waypoints.length);
         pinBtn.disabled = autopilot || starting || stopping || finishing;
         if (autopilot && pinMode) setPinMode(false);
-        clearBtn.disabled = autopilot || stopping || !waypoints.length;
+        clearBtn.disabled = !editableRoute() || !waypoints.length;
+        undoBtn.disabled = !editableRoute() || !waypoints.length;
+        saveRouteBtn.disabled = !editableRoute() || !waypoints.length;
+        savedRoutes.disabled = !editableRoute() || running;
+        loadRouteBtn.disabled = !editableRoute() || running || !savedRoutes.value;
         autoStop.disabled = autopilot;
         byId('speed').disabled = autopilot;
         byId('preset').disabled = autopilot;
@@ -326,11 +488,8 @@
         controls();
       };
       clearBtn.onclick = () => {
-        if (autopilot) return;
-        for (const p of waypoints) map.removeLayer(p.marker);
-        waypoints.length = 0;
-        routeIndex = 0;
-        controls();
+        if (!editableRoute()) return;
+        clearPins(); rememberDraft();
         status.textContent = 'Pins cleared.';
       };
       followBtn.onclick = async () => {
@@ -365,6 +524,12 @@
         }
       };
       document.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' &&
+            !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && editableRoute()) {
+          e.preventDefault();
+          undoBtn.click();
+          return;
+        }
         if (e.key === 'Escape' && pinMode) {
           setPinMode(false);
           status.textContent = 'Pin mode OFF. Your route pins are saved.';
@@ -434,7 +599,9 @@
           const changed = r.state !== lastRouteStatus;
           lastRouteStatus = r.state;
           if (!autopilot && !active && !changed) return;
-          if (active && !autopilot && waypoints.length === 0 && r.points) {
+          if (active && !autopilot && Array.isArray(r.points)) {
+            // An active route on the backend overrides a stale browser draft.
+            clearPins();
             for (const p of r.points) addPin(p);
           }
           if (active || autopilot || changed) {
@@ -452,6 +619,8 @@
           if (autopilot) status.textContent = 'Autopilot status unavailable: ' + e.message;
         }
       }
+      refreshSavedRoutes();
+      restoreDraft();
       position(); controls(); requestAnimationFrame(animate);
       setInterval(() => { void pollRoute(); }, 900);
       void pollRoute();

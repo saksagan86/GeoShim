@@ -54,7 +54,18 @@ function execute(command, args = []) {
     child.on('close', code => {
       clearTimeout(timer);
       if (code === 0) resolve(output.trim());
-      else reject(Error(timedOut ? 'SSH timed out' : 'geoshim/SSH failed: ' + (errors || output || code)));
+      else {
+        const detail = command === 'move'
+          ? ' [sent speed=' + Number(args[5]).toFixed(2) +
+            ' m/s (' + (Number(args[5]) * 3.6).toFixed(0) +
+            ' km/h), course=' + args[7] + '°; lat/lon in local server log]'
+          : '';
+        if (command === 'move') {
+          console.error('Rejected GeoShim move:', args.join(' '));
+        }
+        reject(Error(timedOut ? 'SSH timed out' :
+          'geoshim/SSH failed: ' + (errors || output || code) + detail));
+      }
     });
   });
 }
@@ -121,10 +132,17 @@ function coord(lat, lon) {
   return { lat, lon };
 }
 function fixArgs(lat, lon, speed = 0, course = -1) {
-  return ['-x', numeric(lat, -90, 90, 'latitude'),
-          '-y', numeric(lon, -180, 180, 'longitude'),
-          '--speed', numeric(speed, 0, 100, 'speed'),
-          '--course', numeric(course, -1, 360, 'course')];
+  const latitude = numeric(lat, -90, 90, 'latitude');
+  const longitude = numeric(lon, -180, 180, 'longitude');
+  const velocity = numeric(speed, 0, 100, 'speed');
+  // iPhone CLI accepts -1 (unknown), or a heading in [0, 360).
+  // A bearing just below north can round from 359.99999999 to 360.0000000,
+  // which the CLI rejects. Normalize *after* rounding too.
+  if (course !== -1) numeric(course, 0, 360, 'course');
+  const rounded = course === -1 ? -1 : Math.round((course % 360) * 1e7) / 1e7;
+  const safeCourse = (rounded >= 360 ? 0 : rounded).toFixed(7);
+  return ['-x', latitude, '-y', longitude,
+          '--speed', velocity, '--course', safeCourse];
 }
 async function jsonBody(req) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw Error('Expected JSON body');
@@ -243,7 +261,8 @@ async function routeTick() {
     }
   } catch (err) {
     r.state = 'error';
-    r.message = String(err.message || err);
+    r.message = 'Route stopped after a rejected move: ' + String(err.message || err) +
+      '. GPS spoofing remains enabled; use Stop to close Cheapshot before restoring GPS.';
   } finally {
     routeTickBusy = false;
   }

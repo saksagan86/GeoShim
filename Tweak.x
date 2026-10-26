@@ -413,6 +413,119 @@ static void gs_swizzleDelegateClass(Class cls) {
                        (IMP)gs_didUpdateToLocation, gLegacyOrig);
 }
 
+#pragma mark - CheapShot Trace2 latency observer (passive)
+
+// Probe the exact Swift delegate consumed by the game, while forwarding its
+// location array UNMODIFIED to the original implementation. This is deliberately
+// based on Trace2 and does not alter its restart / spoofing behavior.
+static IMP gGameObserverOriginal = NULL;
+static BOOL gGameObserverInstalled = NO;
+static CFAbsoluteTime gGamePrefsChangedAt = 0;
+
+static double gs_metresFromTarget(CLLocation *loc) {
+    if (!loc || !CLLocationCoordinate2DIsValid(loc.coordinate)) return -1;
+    CLLocationCoordinate2D target = [GSConfig current].coordinate;
+    if (!CLLocationCoordinate2DIsValid(target)) return -1;
+    CLLocation *targetLoc = [[CLLocation alloc] initWithLatitude:target.latitude
+                                                       longitude:target.longitude];
+    return [loc distanceFromLocation:targetLoc];
+}
+
+static void gs_gameLocationObserved(id self, SEL _cmd,
+                                    CLLocationManager *manager, NSArray *locations) {
+    @try {
+        CLLocation *loc = [locations isKindOfClass:[NSArray class]] ? locations.lastObject : nil;
+        if ([loc isKindOfClass:[CLLocation class]]) {
+            static CFAbsoluteTime lastLog = 0;
+            static unsigned int logs = 0;
+            static CLLocation *previous = nil;
+            static BOOL prevNear = NO;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            double dist = gs_metresFromTarget(loc);
+            BOOL near = dist >= 0 && dist < 250.0;
+            double movement = -1, elapsed = -1;
+
+            @synchronized([GSConfig class]) {
+                if (previous && CLLocationCoordinate2DIsValid(previous.coordinate)) {
+                    movement = [loc distanceFromLocation:previous];
+                    elapsed = [loc.timestamp timeIntervalSinceDate:previous.timestamp];
+                }
+                previous = loc;
+            }
+
+            if (logs < 200 && (logs < 8 || now - lastLog > 5.0 || prevNear != near)) {
+                logs++;
+                lastLog = now;
+                prevNear = near;
+                NSLog(@"[GeoShimLatency] GAME callback targetDistanceM=%.0f match=%d "
+                      @"hAcc=%.1f vAcc=%.1f gpsSpeedMS=%.2f ageS=%.1f "
+                      @"prevMoveM=%.0f prevElapsedS=%.1f secsAfterChange=%.1f "
+                      @"preciseAuth=%ld",
+                      dist, near, loc.horizontalAccuracy, loc.verticalAccuracy,
+                      loc.speed, -[loc.timestamp timeIntervalSinceNow],
+                      movement, elapsed,
+                      gGamePrefsChangedAt > 0 ? now - gGamePrefsChangedAt : -1,
+                      manager ? (long)manager.accuracyAuthorization : -1L);
+            }
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[GeoShimLatency] passive callback logger exception: %@", e);
+    }
+    if (gGameObserverOriginal) {
+        ((void (*)(id, SEL, CLLocationManager *, NSArray *))gGameObserverOriginal)
+            (self, _cmd, manager, locations);
+    }
+}
+
+static void gs_installGameObserver(void) {
+    if (gGameObserverInstalled) return;
+    Class cls = NSClassFromString(@"Cheapshot.LocationManager");
+    if (!cls) cls = objc_getClass("_TtC9Cheapshot15LocationManager");
+    SEL sel = @selector(locationManager:didUpdateLocations:);
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    NSLog(@"[GeoShimLatency] game delegate=%p callback=%p", cls, m);
+    if (!m) return;
+    IMP old = class_getMethodImplementation(cls, sel);
+    gGameObserverOriginal = old;  // never leave a brief window without a forward target
+    IMP own = class_replaceMethod(cls, sel, (IMP)gs_gameLocationObserved,
+                                  method_getTypeEncoding(m));
+    if (own) gGameObserverOriginal = own;
+    gGameObserverInstalled = YES;
+    NSLog(@"[GeoShimLatency] passive game observer installed original=%p",
+          (void *)gGameObserverOriginal);
+}
+
+// Enumerate ObjC-visible entry points and Swift-stored ivar names; this only
+// inspects metadata and never changes the game's accuracy/speed checks.
+static void gs_inspectGameChecks(void) {
+    NSArray<NSString *> *names = @[
+        @"Cheapshot.AccuracyLocationChecker",
+        @"Cheapshot.RemoteConfigManager",
+        @"Cheapshot.ReducedLocationAccuracyBlockerViewModel"
+    ];
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        NSLog(@"[GeoShimLatency] inspect class=%@ found=%d", name, cls != Nil);
+        if (!cls) continue;
+        unsigned int methodsCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodsCount);
+        NSLog(@"[GeoShimLatency] inspect %@ objcMethods=%u", name, methodsCount);
+        for (unsigned int i = 0; methods && i < methodsCount && i < 50; i++) {
+            NSLog(@"[GeoShimLatency] inspect %@ method=%s",
+                  name, sel_getName(method_getName(methods[i])));
+        }
+        if (methods) free(methods);
+        unsigned int ivarsCount = 0;
+        Ivar *ivars = class_copyIvarList(cls, &ivarsCount);
+        NSLog(@"[GeoShimLatency] inspect %@ ivars=%u", name, ivarsCount);
+        for (unsigned int i = 0; ivars && i < ivarsCount && i < 50; i++) {
+            NSLog(@"[GeoShimLatency] inspect %@ ivar=%s",
+                  name, ivar_getName(ivars[i]));
+        }
+        if (ivars) free(ivars);
+    }
+}
+
 #pragma mark - App-side fallback: synthetic update timer
 
 // Deliver one spoofed fix to the manager's delegate, unless a real callback
@@ -525,6 +638,16 @@ static void gs_reconcileManagers(void) {
         if (!factory.active) return real;
         if (real) [factory noteRealLocation:real];
         CLLocation *fake = [factory spoofedLocationFromReal:real];
+        if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+            static unsigned int polled = 0;
+            if (__sync_fetch_and_add(&polled, 1) < 35) {
+                NSLog(@"[GeoShimLatency] GAME polled location targetDistanceM=%.0f "
+                      @"realH=%.1f sentH=%.1f",
+                      gs_metresFromTarget(fake ?: real),
+                      real ? real.horizontalAccuracy : -1.0,
+                      fake ? fake.horizontalAccuracy : -1.0);
+            }
+        }
         return fake ?: real;
     } @catch (NSException *e) {
         GSLog(@"app: -location hook failed: %@", e);
@@ -628,6 +751,13 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
                             CFDictionaryRef userInfo) {
     @try {
         [GSConfig reload];
+        if (!gs_isLocationd() &&
+            [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+            gGamePrefsChangedAt = CFAbsoluteTimeGetCurrent();
+            NSLog(@"[GeoShimLatency] GAME preference update enabled=%d generation=%llu",
+                  [GSConfig current].enabled,
+                  (unsigned long long)[GSConfig current].generation);
+        }
         // Harmless in locationd (no managers were ever registered there).
         gs_reconcileManagers();
         if (gs_isLocationd()) gs_restartLocationdIfCoordinateChanged();
@@ -711,6 +841,14 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         gManagers = [NSHashTable weakObjectsHashTable];
 
         %init(GSClientHooks);
+        if ([bundleID isEqualToString:@"co.cheapshot.new"]) {
+            gs_installGameObserver();
+            gs_inspectGameChecks();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               gs_installGameObserver();
+                           });
+        }
         GSLog(@"app fallback installed for %@ (enabled=%d)", bundleID, config.enabled);
     }
 }

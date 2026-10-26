@@ -1,6 +1,6 @@
 Package: xyz.regulad.geoshim
 Name: GeoShim
-Version: 0.2.1~trace2probe3
+Version: 0.2.1~trace2probe4
 Architecture: iphoneos-arm64e
 Description: System-wide location substitution via in-process CoreLocation hooks and a locationd interceptor
 Maintainer: regulad

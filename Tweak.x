@@ -437,16 +437,63 @@ static double gs_metresFromTarget(CLLocation *loc) {
 // leave the game unchanged and emit a bounded diagnostic message.
 static id gs_objectIvarNamed(id owner, const char *name) {
     if (!owner) return nil;
-    Ivar ivar = class_getInstanceVariable(object_getClass(owner), name);
-    if (!ivar) return nil;
-    const char *type = ivar_getTypeEncoding(ivar);
-    return type && type[0] == '@' ? object_getIvar(owner, ivar) : nil;
+    Class cls = object_getClass(owner);
+    Ivar ivar = class_getInstanceVariable(cls, name);
+    if (!ivar) {
+        char underscored[128];
+        snprintf(underscored, sizeof(underscored), "_%s", name);
+        ivar = class_getInstanceVariable(cls, underscored);
+    }
+    if (ivar) {
+        const char *type = ivar_getTypeEncoding(ivar);
+        if (type && type[0] == '@') {
+            id val = object_getIvar(owner, ivar);
+            if (val) return val;
+        }
+    }
+    // Swift NSObject subclasses sometimes keep backing ivars private but remain
+    // key-value compliant. Guard against unrecognized selectors and exceptions.
+    if (class_getInstanceMethod(cls, @selector(valueForKey:))) {
+        @try {
+            return [owner valueForKey:[NSString stringWithUTF8String:name]];
+        } @catch (NSException *ignored) {}
+    }
+    return nil;
+}
+
+// Read-only runtime metadata, emitted once. No coordinates or user data.
+static void gs_inspectJumpChainClasses(void) {
+    static BOOL ran = NO;
+    if (ran) return;
+    ran = YES;
+    NSArray<NSString *> *names = @[
+        @"Cheapshot.LocationManager", @"Cheapshot.SettingsManager",
+        @"Cheapshot.RemoteConfigManager", @"Cheapshot.LocationCheckingService",
+        @"Cheapshot.BigJumpsLocationsChecker"
+    ];
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        NSLog(@"[GeoShimJumpLayout] class=%@ superclass=%s instanceBytes=%zu ivars=%u",
+              name, class_getSuperclass(cls) ? class_getName(class_getSuperclass(cls)) : "nil",
+              class_getInstanceSize(cls), count);
+        for (unsigned int i = 0; ivars && i < count && i < 45; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            NSLog(@"[GeoShimJumpLayout] %@ ivar=%s type=%s offset=%td",
+                  name, ivar_getName(ivars[i]), type ? type : "?",
+                  ivar_getOffset(ivars[i]));
+        }
+        if (ivars) free(ivars);
+    }
 }
 
 static void gs_tryDisableBigJumpsCheck(id locationManager) {
     static unsigned int reportCount = 0;
     static BOOL reportedSuccess = NO;
     @try {
+        gs_inspectJumpChainClasses();
         Class settingsClass = NSClassFromString(@"Cheapshot.SettingsManager");
         Class configClass = NSClassFromString(@"Cheapshot.RemoteConfigManager");
         id settings = gs_objectIvarNamed(locationManager, "settingsManager");

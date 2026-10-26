@@ -14,7 +14,7 @@
     </array>
     <key>Classes</key>
     <array>
-      <string>SRWebSocket</string>
+      <string>CLLocationManager</string>
     </array>
     <key>Mode</key>
     <string>Any</string>

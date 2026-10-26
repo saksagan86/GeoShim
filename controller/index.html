@@ -45,6 +45,9 @@
     .switch input { accent-color: #4d95ff; }
     .switch label { margin: 0; }
     .leaflet-container { font-family: system-ui, sans-serif; }
+    #map.pin-mode, #map.pin-mode .leaflet-grab { cursor: crosshair !important; }
+    #pinMode[aria-pressed="true"] { background: #21634f; border-color: #4bbf95; }
+    a { color: #9ecaff; }
     @media (max-width: 850px) { main { grid-template-columns: 1fr; } #map { min-height: 55vh; } aside { border-left: 0; border-top: 1px solid #344258; } }
   </style>
 </head>
@@ -87,18 +90,20 @@
       </section>
       <section class="panel">
         <h2>Autopilot route</h2>
-        <p class="small hint">Hold <strong>Shift</strong> and click the map to add numbered waypoints. The controller visits them in order at the selected speed.</p>
+        <p class="small hint">Click <strong>Add pins</strong>, then click the map to place numbered stops. Click <strong>Done adding pins</strong> when finished. Shift+click also adds a pin at any time.</p>
         <div class="actions">
+          <button id="pinMode" aria-pressed="false">Add pins</button>
           <button id="follow">Follow pins</button>
           <button id="clearRoute">Clear pins</button>
         </div>
-        <ul id="routeList" class="route-list" aria-live="polite"><li>No waypoints. Shift+click the map.</li></ul>
+        <ul id="routeList" class="route-list" aria-live="polite"><li>No waypoints. Use Add pins, then click the map.</li></ul>
         <p class="small" id="routeProgress">Route distance: 0 km</p>
         <div class="switch">
           <input id="autoStop" type="checkbox" checked>
           <label for="autoStop">Close Cheapshot, then restore GPS at route end</label>
         </div>
         <p class="small">With this checked, route completion force-closes Cheapshot, verifies it is gone, then restores real GPS. If closure fails, spoofing remains enabled. The Stop button follows the same safe order.</p>
+        <p class="small"><a href="https://cheapshot.pro/map" target="_blank" rel="noopener noreferrer">Open Cheapshot Pro monument map ↗</a> (a separate community map; sign-in may be required for monuments).</p>
       </section>
       <section class="panel">
         <h2>Coordinates</h2>
@@ -115,11 +120,11 @@
       const byId = id => document.getElementById(id);
       const status = byId('status');
       const startBtn = byId('start'), pauseBtn = byId('pause'), stopBtn = byId('stop');
-      const followBtn = byId('follow'), clearBtn = byId('clearRoute'), autoStop = byId('autoStop');
+      const pinBtn = byId('pinMode'), followBtn = byId('follow'), clearBtn = byId('clearRoute'), autoStop = byId('autoStop');
       let lat = 51.9225, lon = 4.47917;
       let running = false, paused = false, starting = false, stopping = false, autopilot = false, finishing = false;
       let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = null;
-      let wasMoving = false, heading = -1, routeIndex = 0, routeNotice = '';
+      let wasMoving = false, heading = -1, routeIndex = 0, routeNotice = '', pinMode = false;
       const keys = new Set(), waypoints = [];
       const R = 6371000;
       const rad = x => x * Math.PI / 180;
@@ -129,7 +134,7 @@
         startBtn.disabled = true;
         return;
       }
-      const map = L.map('map', { zoomControl: true }).setView([lat, lon], 15);
+      const map = L.map('map', { zoomControl: true, boxZoom: false }).setView([lat, lon], 15);
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
       }).addTo(map);
@@ -187,7 +192,7 @@
         }
         if (!waypoints.length) {
           const li = document.createElement('li');
-          li.textContent = 'No waypoints. Shift+click the map.';
+          li.textContent = 'No waypoints. Use Add pins, then click the map.';
           list.append(li);
         }
         const etaMin = (remaining / Math.max(1, speedKmh / 3.6)) / 60;
@@ -197,14 +202,28 @@
           : 'Route distance: 0 km';
         followBtn.textContent = autopilot ? 'Cancel route' : 'Follow pins';
       }
+      function setPinMode(enabled) {
+        pinMode = Boolean(enabled);
+        byId('map').classList.toggle('pin-mode', pinMode);
+        pinBtn.setAttribute('aria-pressed', String(pinMode));
+        pinBtn.textContent = pinMode ? 'Done adding pins' : 'Add pins';
+      }
+      pinBtn.onclick = () => {
+        if (autopilot || starting || stopping || finishing) return;
+        setPinMode(!pinMode);
+        status.textContent = pinMode
+          ? 'Pin mode ON: click the map to add stops. Press Escape or Done adding pins to finish.'
+          : 'Pin mode OFF. Your route pins are saved.';
+      };
       map.on('click', event => {
-        if (event.originalEvent?.shiftKey) {
-          if (autopilot || waypoints.length >= 100) {
-            status.textContent = 'Cancel the active route first (maximum 100 pins).';
+        if (pinMode || event.originalEvent?.shiftKey) {
+          if (autopilot || starting || stopping || finishing || waypoints.length >= 100) {
+            status.textContent = 'Cannot add pins during a route or transition (maximum 100 pins).';
             return;
           }
           addPin(event.latlng);
-          status.textContent = 'Pin ' + waypoints.length + ' added. Shift+click to add another.';
+          status.textContent = 'Pin ' + waypoints.length + ' added. ' +
+            (pinMode ? 'Click again to add another; use Done adding pins to finish.' : 'Use Add pins to add more.');
         } else if (!running && !starting) {
           lat = event.latlng.lat; lon = event.latlng.lng;
           position(); renderRoute();
@@ -238,6 +257,8 @@
         pauseBtn.disabled = !running || starting || stopping || finishing;
         pauseBtn.textContent = paused ? 'Resume' : 'Pause';
         followBtn.disabled = starting || stopping || finishing || (!autopilot && !waypoints.length);
+        pinBtn.disabled = autopilot || starting || stopping || finishing;
+        if (autopilot && pinMode) setPinMode(false);
         clearBtn.disabled = autopilot || stopping || !waypoints.length;
         autoStop.disabled = autopilot;
         byId('speed').disabled = autopilot;
@@ -321,6 +342,7 @@
           return;
         }
         if (!waypoints.length) return;
+        setPinMode(false);
         if (!await startSession()) return;
         if (inFlight) await inFlight.catch(() => {});
         try {
@@ -337,6 +359,11 @@
         }
       };
       document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && pinMode) {
+          setPinMode(false);
+          status.textContent = 'Pin mode OFF. Your route pins are saved.';
+          return;
+        }
         if (e.repeat || e.ctrlKey || e.metaKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
         const k = e.key.toLowerCase();
         if ('wasd'.includes(k) && k.length === 1) {

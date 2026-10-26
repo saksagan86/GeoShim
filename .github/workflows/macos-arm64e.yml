@@ -9,6 +9,7 @@ on:
       - diagnostics/trace2-latency-observer-20261026
       - experiments/cheapshot-bigjumps-20261026
       - experiments/cheapshot-kvc-20261026
+      - experiments/cheapshot-swiftfield-20261026
 
 permissions:
   contents: read

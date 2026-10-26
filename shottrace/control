@@ -1,8 +1,8 @@
 Package: xyz.regulad.shottrace
-Name: ShotTrace (load-only probe)
-Version: 0.1.5
+Name: ShotTrace (read-only)
+Version: 0.1.6
 Architecture: iphoneos-arm64e
-Description: Inert, constructor-only Cheapshot injection diagnostic
+Description: Time-limited metadata-only read-only Cheapshot WebSocket diagnostic
 Maintainer: regulad
 Author: regulad
 Section: Tweaks

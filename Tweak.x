@@ -348,10 +348,21 @@ static void gs_didUpdateLocations(id self, SEL _cmd, CLLocationManager *manager,
             if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
                 CLLocation *lastOriginal = locations.lastObject;
                 CLLocation *lastDelivered = out.lastObject;
-                NSLog(@"[GeoShimLocProbe] didUpdate delegate=%@ count=%lu realHAcc=%.1f sentHAcc=%.1f",
-                      NSStringFromClass(object_getClass(self)), (unsigned long)out.count,
-                      [lastOriginal isKindOfClass:[CLLocation class]] ? lastOriginal.horizontalAccuracy : -1.0,
-                      [lastDelivered isKindOfClass:[CLLocation class]] ? lastDelivered.horizontalAccuracy : -1.0);
+                static unsigned int loggedCallbacks = 0;
+                if (__sync_fetch_and_add(&loggedCallbacks, 1) < 30) {
+                    GSConfig *cfg = [GSConfig current];
+                    CLLocationCoordinate2D target = cfg.coordinate;
+                    CLLocationCoordinate2D sent = lastDelivered.coordinate;
+                    BOOL nearTarget = fabs(sent.latitude - target.latitude) < 0.002 &&
+                                      fabs(sent.longitude - target.longitude) < 0.002;
+                    NSLog(@"[GeoShimAccuracyProbe] callback delegate=%@ n=%lu realH=%.1f realV=%.1f sentH=%.1f sentV=%.1f nearTarget=%d age=%.2fs managerAuth=%ld preciseAuth=%ld desired=%.1f",
+                          NSStringFromClass(object_getClass(self)), (unsigned long)out.count,
+                          lastOriginal.horizontalAccuracy, lastOriginal.verticalAccuracy,
+                          lastDelivered.horizontalAccuracy, lastDelivered.verticalAccuracy,
+                          nearTarget, -[lastDelivered.timestamp timeIntervalSinceNow],
+                          (long)manager.authorizationStatus, (long)manager.accuracyAuthorization,
+                          manager.desiredAccuracy);
+                }
             }
             if (orig) {
                 ((void (*)(id, SEL, CLLocationManager *, NSArray *))orig)(self, _cmd, manager, out);
@@ -419,6 +430,39 @@ static void gs_swizzleDelegateClass(Class cls) {
                        (IMP)gs_didUpdateLocations, gModernOrig);
     gs_swizzleSelector(cls, @selector(locationManager:didUpdateToLocation:fromLocation:),
                        (IMP)gs_didUpdateToLocation, gLegacyOrig);
+}
+
+// Passive inspection only: identify the game's own accuracy gate without
+// changing its behavior. Swift-only functions may not be ObjC selectors; when
+// absent, that absence is itself useful evidence for the next analysis step.
+static void gs_probeCheapshotAccuracyClasses(void) {
+    NSArray<NSString *> *names = @[
+        @"Cheapshot.AccuracyLocationChecker",
+        @"Cheapshot.ReducedLocationAccuracyBlockerViewModel"
+    ];
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        NSLog(@"[GeoShimAccuracyProbe] class=%@ found=%d", name, cls != Nil);
+        if (!cls) continue;
+
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        NSLog(@"[GeoShimAccuracyProbe] class=%@ ownObjCMethods=%u", name, methodCount);
+        for (unsigned int i = 0; methods && i < methodCount && i < 40; i++) {
+            NSLog(@"[GeoShimAccuracyProbe] method=%@ selector=%s",
+                  name, sel_getName(method_getName(methods[i])));
+        }
+        if (methods) free(methods);
+
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+        NSLog(@"[GeoShimAccuracyProbe] class=%@ ivars=%u", name, ivarCount);
+        for (unsigned int i = 0; ivars && i < ivarCount && i < 40; i++) {
+            NSLog(@"[GeoShimAccuracyProbe] ivar=%@ name=%s",
+                  name, ivar_getName(ivars[i]));
+        }
+        if (ivars) free(ivars);
+    }
 }
 
 // CheapShot sometimes creates its Swift LocationManager delegate through an
@@ -587,6 +631,17 @@ static void gs_pushCurrentFixToManagers(void) {
         if (!factory.active) return real;
         if (real) [factory noteRealLocation:real];
         CLLocation *fake = [factory spoofedLocationFromReal:real];
+        if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+            static unsigned int loggedPolls = 0;
+            if (__sync_fetch_and_add(&loggedPolls, 1) < 20) {
+                CLLocationCoordinate2D sent = (fake ?: real).coordinate;
+                CLLocationCoordinate2D target = [GSConfig current].coordinate;
+                BOOL nearTarget = fabs(sent.latitude - target.latitude) < 0.002 &&
+                                  fabs(sent.longitude - target.longitude) < 0.002;
+                NSLog(@"[GeoShimAccuracyProbe] polled CLLocationManager.location realH=%.1f fakeH=%.1f nearTarget=%d",
+                      real.horizontalAccuracy, fake.horizontalAccuracy, nearTarget);
+            }
+        }
         return fake ?: real;
     } @catch (NSException *e) {
         GSLog(@"app: -location hook failed: %@", e);
@@ -778,8 +833,12 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         %init(GSClientHooks);
         if ([bundleID isEqualToString:@"co.cheapshot.new"]) {
             gs_probeCheapshotDelegateClass();
+            gs_probeCheapshotAccuracyClasses();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ gs_probeCheapshotDelegateClass(); });
+                           dispatch_get_main_queue(), ^{
+                               gs_probeCheapshotDelegateClass();
+                               gs_probeCheapshotAccuracyClasses();
+                           });
         }
         GSLog(@"app fallback installed for %@ (enabled=%d)", bundleID, config.enabled);
     }

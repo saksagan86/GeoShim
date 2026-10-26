@@ -10,6 +10,7 @@
 #import <notify.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <math.h>
 
 #import "GSCommon.h"
 
@@ -23,6 +24,7 @@ static void usage(void) {
         "usage:\n"
         "  geoshim start -x <lat> -y <lon> [-a <alt>] [options]\n"
         "  geoshim stop\n"
+        "  geoshim move -x <lat> -y <lon> [--speed <m/s>] [--course <degrees>]\n"
         "  geoshim fallback <on|off>\n"
         "  geoshim status [--json]\n"
         "\n"
@@ -138,6 +140,9 @@ static int commandStart(NSArray<NSString *> *args) {
     }
 
     prefs[@"Enabled"] = @YES;
+    prefs[@"ContinuousMode"] = @NO;
+    prefs[@"MotionSpeedMps"] = @0.0;
+    prefs[@"MotionCourseDeg"] = @(-1.0);
     if (!prefs[@"SourceInfoMode"]) prefs[@"SourceInfoMode"] = @"nil";
     if (!prefs[@"JitterMetres"]) prefs[@"JitterMetres"] = @2.0;
     if (!prefs[@"UpdateIntervalSec"]) prefs[@"UpdateIntervalSec"] = @1.0;
@@ -148,9 +153,68 @@ static int commandStart(NSArray<NSString *> *args) {
     return 0;
 }
 
+
+static BOOL parseFiniteDouble(NSString *text, double *out) {
+    if (!text || !out) return NO;
+    NSScanner *scanner = [NSScanner scannerWithString:text];
+    double value = 0.0;
+    if (![scanner scanDouble:&value] || !scanner.isAtEnd || !isfinite(value)) return NO;
+    *out = value;
+    return YES;
+}
+
+// Update coordinates without bouncing locationd. This only works after a
+// normal 'geoshim start' has enabled spoofing on the device.
+static int commandMove(NSArray<NSString *> *args) {
+    NSMutableDictionary *prefs = readPrefs();
+    if (![prefs[@"Enabled"] boolValue]) {
+        fprintf(stderr, "geoshim: run 'geoshim start -x LAT -y LON' first\n");
+        return 1;
+    }
+    double lat = 0.0, lon = 0.0, speed = 0.0, course = -1.0;
+    BOOL haveLat = NO, haveLon = NO;
+    for (NSUInteger i = 0; i < args.count; i++) {
+        NSString *arg = args[i];
+        NSString *next = (i + 1 < args.count) ? args[i + 1] : nil;
+        if ([arg isEqualToString:@"-x"] && next) {
+            if (!parseFiniteDouble(next, &lat)) return 1;
+            haveLat = YES; i++;
+        } else if ([arg isEqualToString:@"-y"] && next) {
+            if (!parseFiniteDouble(next, &lon)) return 1;
+            haveLon = YES; i++;
+        } else if ([arg isEqualToString:@"--speed"] && next) {
+            if (!parseFiniteDouble(next, &speed)) return 1;
+            i++;
+        } else if ([arg isEqualToString:@"--course"] && next) {
+            if (!parseFiniteDouble(next, &course)) return 1;
+            i++;
+        } else {
+            fprintf(stderr, "geoshim: invalid move argument: %s\n", arg.UTF8String);
+            return 1;
+        }
+    }
+    if (!haveLat || !haveLon || speed < 0.0 || speed > 20.0 ||
+        (course != -1.0 && (course < 0.0 || course >= 360.0)) ||
+        !CLLocationCoordinate2DIsValid(CLLocationCoordinate2DMake(lat, lon))) {
+        fprintf(stderr, "geoshim: invalid move coordinates/speed/course\n");
+        return 1;
+    }
+    prefs[@"Latitude"] = @(lat);
+    prefs[@"Longitude"] = @(lon);
+    prefs[@"ContinuousMode"] = @YES;
+    prefs[@"MotionSpeedMps"] = @(speed);
+    prefs[@"MotionCourseDeg"] = @(course);
+    if (!writePrefs(prefs)) return 1;
+    printf("geoshim: live fix %.7f,%.7f (speed %.2f m/s)\n", lat, lon, speed);
+    return 0;
+}
+
 static int commandStop(void) {
     NSMutableDictionary *prefs = readPrefs();
     prefs[@"Enabled"] = @NO;
+    prefs[@"ContinuousMode"] = @NO;
+    prefs[@"MotionSpeedMps"] = @0.0;
+    prefs[@"MotionCourseDeg"] = @(-1.0);
     if (!writePrefs(prefs)) return 1;
     printf("geoshim: disabled; clients see real locations again\n");
     return 0;
@@ -236,6 +300,7 @@ static NSDictionary *statusSnapshot(void) {
         @"visit_hook": @(visitHook),
         @"serving": @(serving),
         @"has_coordinate": @(hasCoord),
+        @"continuous_mode": @([prefs[@"ContinuousMode"] boolValue]),
         @"latitude": @(lat),
         @"longitude": @(lon),
     };
@@ -292,6 +357,7 @@ static int commandStatus(NSArray<NSString *> *args) {
            [prefs[@"Latitude"] doubleValue], [prefs[@"Longitude"] doubleValue]);
     printf("altitude:    %.1f m\n", [prefs[@"Altitude"] doubleValue]);
     printf("source info: %s\n", [prefs[@"SourceInfoMode"] ?: @"nil" UTF8String]);
+    printf("continuous:  %s\n", [prefs[@"ContinuousMode"] boolValue] ? "yes" : "no");
     printf("jitter:      %.1f m (uncertainty)\n", [prefs[@"JitterMetres"] ?: @2.0 doubleValue]);
     printf("interval:    %.2f s\n", [prefs[@"UpdateIntervalSec"] ?: @1.0 doubleValue]);
     printf("synthesize:  %s\n",
@@ -324,6 +390,7 @@ int main(int argc, char *argv[]) {
 
         if ([command isEqualToString:@"start"])    return commandStart(args);
         if ([command isEqualToString:@"stop"])     return commandStop();
+        if ([command isEqualToString:@"move"])     return commandMove(args);
         if ([command isEqualToString:@"fallback"]) return commandFallback(args);
         if ([command isEqualToString:@"status"])   return commandStatus(args);
 

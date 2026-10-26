@@ -875,6 +875,7 @@ static double gDaemonPrevLat = 1e9, gDaemonPrevLon = 1e9;
 // launchd relaunches immediately and the fresh instance reads the new prefs.
 static void gs_restartLocationdIfCoordinateChanged(void) {
     GSConfig *c = [GSConfig current];
+    int previousEnabled = gDaemonPrevEnabled;
     BOOL changed = (gDaemonPrevEnabled != (int)c.enabled) ||
                    (c.enabled && CLLocationCoordinate2DIsValid(c.coordinate) &&
                     (gDaemonPrevLat != c.coordinate.latitude ||
@@ -883,6 +884,12 @@ static void gs_restartLocationdIfCoordinateChanged(void) {
     gDaemonPrevLat = c.coordinate.latitude;
     gDaemonPrevLon = c.coordinate.longitude;
     if (!changed) return;
+    // In live mode only coordinate updates (while already enabled) avoid the
+    // expensive daemon restart. Stop/start still follows the stable behaviour.
+    if (c.enabled && c.continuousMode && previousEnabled == 1) {
+        GSLog(@"[GeoShimLive] coordinate reloaded without locationd restart");
+        return;
+    }
 
     // Synchronous SIGKILL: no dispatch dependency at all. launchd relaunches a
     // fresh locationd that reads the new prefs, so every client re-registers and

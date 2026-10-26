@@ -309,7 +309,11 @@ static double gs_clamp(double v, double lo, double hi) {
         CLLocationCoordinate2D base = config.coordinate;
         CLLocationDirection course = -1.0;
         CLLocationSpeed speed = 0.0;
-        BOOL moving = NO;   // static spoofing: the fix never moves under its own power
+        BOOL moving = config.continuousMode && config.motionSpeedMps > 0.01;
+        if (moving) {
+            speed = config.motionSpeedMps;
+            course = config.motionCourseDeg;
+        }
 
         if (!CLLocationCoordinate2DIsValid(base)) return nil;
 

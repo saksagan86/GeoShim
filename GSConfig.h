@@ -16,6 +16,10 @@ typedef NS_ENUM(NSInteger, GSSourceInfoMode) {
 @interface GSConfig : NSObject
 
 @property (nonatomic, readonly) BOOL enabled;
+// Live coordinate updates skip restarting locationd; intended for controlled GPS simulations.
+@property (nonatomic, readonly) BOOL continuousMode;
+@property (nonatomic, readonly) double motionSpeedMps;
+@property (nonatomic, readonly) double motionCourseDeg;
 
 // Master switch for the in-process (app-side) CoreLocation hooks. On by default:
 // the app-side fallback covers every app unless it is excluded below. A load-time

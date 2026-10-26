@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GeoShim Motion Controller</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #0d1320; color: #e9f0ff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    header { padding: 14px 23px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #273448; }
+    h1 { font-size: 19px; margin: 0; }
+    .tag { background: #263b55; border-radius: 20px; padding: 6px 10px; font-size: 12px; color: #c5daf9; }
+    main { display: grid; grid-template-columns: minmax(350px, 1fr) 320px; min-height: calc(100vh - 57px); }
+    #map { width: 100%; min-height: 640px; background: #c9dfcd; }
+    aside { padding: 24px; border-left: 1px solid #263448; background: #121e2e; }
+    .panel { border: 1px solid #344258; background: #19273a; border-radius: 14px; padding: 15px; margin-bottom: 18px; }
+    h2 { font-size: 15px; margin: 0 0 13px; }
+    label { display: block; color: #b9c8dd; font-size: 13px; margin-bottom: 9px; }
+    button, select { background: #304767; color: #f5f8ff; border: 1px solid #516a8c; padding: 10px 12px; border-radius: 9px; font: inherit; cursor: pointer; }
+    button:hover:not(:disabled) { background: #3c587c; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: #2764d6; border-color: #4684f5; }
+    button.danger { background: #75343a; border-color: #a34e58; }
+    .actions { display: flex; gap: 7px; flex-wrap: wrap; }
+    .actions button { flex: 1; }
+    select { width: 100%; margin-bottom: 12px; }
+    input[type=range] { width: 100%; accent-color: #5694f0; }
+    .small { font-size: 12px; color: #a2b1c5; line-height: 1.6; }
+    .coordinates { color: #a8e3ce; font-family: ui-monospace, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+    .keys { display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(2, 40px); justify-content: center; gap: 5px; margin: 14px auto; }
+    kbd { display: grid; place-items: center; background: #2a3c54; color: #dfeaff; border: 1px solid #5b7599; border-radius: 6px; font: bold 17px ui-monospace,monospace; }
+    kbd.on { background: #2368c9; border-color: #9ac3ff; }
+    #status { white-space: pre-wrap; min-height: 35px; }
+    .leaflet-container { font-family: system-ui, sans-serif; }
+    @media (max-width: 850px) { main { grid-template-columns: 1fr; } #map { min-height: 55vh; } aside { border-left: 0; border-top: 1px solid #344258; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>◉ GeoShim Motion Controller</h1>
+    <span id="connection" class="tag">Checking connection…</span>
+  </header>
+  <main>
+    <div id="map" aria-label="Interactive map; click to choose a starting coordinate"></div>
+    <aside>
+      <section class="panel">
+        <h2>Session</h2>
+        <div class="actions">
+          <button class="primary" id="start">Start</button>
+          <button id="pause" disabled>Pause</button>
+          <button class="danger" id="stop" disabled>Stop</button>
+        </div>
+        <p class="small">Click the map to select a starting point before starting. Start activates GeoShim once; subsequent movement uses live coordinate updates.</p>
+        <p id="status" class="small">Idle</p>
+      </section>
+      <section class="panel">
+        <h2>Motion</h2>
+        <label for="preset">Preset</label>
+        <select id="preset">
+          <option value="5">Walking — 5 km/h</option>
+          <option value="10">Running — 10 km/h</option>
+          <option value="20">Cycling — 20 km/h</option>
+        </select>
+        <label for="speed">Speed: <strong id="speedValue">5.0</strong> km/h</label>
+        <input type="range" id="speed" min="1" max="30" step=".5" value="5">
+        <div class="keys" aria-label="WASD keyboard directions">
+          <span></span><kbd id="keyw">W</kbd><span></span>
+          <kbd id="keya">A</kbd><kbd id="keys">S</kbd><kbd id="keyd">D</kbd>
+        </div>
+        <p class="small">Hold W/A/S/D to move. Diagonal movement is normalized. Release keys to stop. The phone receives at most one new fix per second.</p>
+      </section>
+      <section class="panel">
+        <h2>Coordinates</h2>
+        <p class="coordinates" id="coords">51.9225000, 4.4791700</p>
+        <p class="small" id="heading">Direction: stopped</p>
+        <button id="center">Center map</button>
+        <p class="small">Local tool for development and controlled GPS testing. Games may reject or log simulated locations; successful delivery is not guaranteed.</p>
+      </section>
+    </aside>
+  </main>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    (() => {
+      const byId = id => document.getElementById(id);
+      const status = byId('status');
+      const startBtn = byId('start'), pauseBtn = byId('pause'), stopBtn = byId('stop');
+      let lat = 51.9225, lon = 4.47917, running = false, paused = false;
+      let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = false;
+      let wasMoving = false, heading = -1;
+      const keys = new Set();
+
+      if (!window.L) {
+        status.textContent = 'Map library unavailable. Check internet access.';
+        startBtn.disabled = true;
+        return;
+      }
+      const map = L.map('map', { zoomControl: true }).setView([lat, lon], 15);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(map);
+      const marker = L.circleMarker([lat, lon], {
+        radius: 10, color: '#ffffff', weight: 3, fillColor: '#2764d6', fillOpacity: 1
+      }).addTo(map);
+      marker.bindTooltip('Simulated location', { direction: 'top' });
+      const position = () => {
+        marker.setLatLng([lat, lon]);
+        byId('coords').textContent = lat.toFixed(7) + ', ' + lon.toFixed(7);
+        byId('heading').textContent = heading < 0 ? 'Direction: stopped' : 'Direction: ' + heading.toFixed(0) + '°';
+      };
+      map.on('click', event => {
+        if (running) return;
+        lat = event.latlng.lat; lon = event.latlng.lng; position();
+        status.textContent = 'Starting coordinate selected.';
+      });
+      byId('center').onclick = () => map.setView([lat, lon], map.getZoom());
+      byId('preset').onchange = e => {
+        byId('speed').value = e.target.value;
+        updateSpeed();
+      };
+      function updateSpeed() {
+        speedKmh = Number(byId('speed').value);
+        byId('speedValue').textContent = speedKmh.toFixed(1);
+      }
+      byId('speed').oninput = updateSpeed;
+      async function api(path, data) {
+        const options = data === undefined ? {} : {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        };
+        const response = await fetch(path, options);
+        const body = await response.json();
+        if (!response.ok) throw Error(body.error || 'Request failed');
+        return body;
+      }
+      function controls() {
+        startBtn.disabled = running;
+        stopBtn.disabled = !running;
+        pauseBtn.disabled = !running;
+        pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+      }
+      startBtn.onclick = async () => {
+        startBtn.disabled = true;
+        status.textContent = 'Starting GeoShim on iPhone…';
+        try {
+          await api('/api/start', { lat, lon });
+          running = true; paused = false; dirty = true; lastSend = 0;
+          status.textContent = 'Active. Hold WASD to move.';
+        } catch (e) {
+          status.textContent = 'Start failed: ' + e.message;
+        }
+        controls();
+      };
+      pauseBtn.onclick = () => {
+        paused = !paused;
+        keys.clear();
+        dirty = true;
+        status.textContent = paused ? 'Paused at current coordinate.' : 'Resumed.';
+        controls();
+      };
+      stopBtn.onclick = async () => {
+        running = false; paused = false; keys.clear(); controls();
+        status.textContent = 'Disabling spoofing…';
+        try {
+          await api('/api/stop');
+          status.textContent = 'Spoofing disabled on iPhone.';
+        } catch (e) {
+          status.textContent = 'Stop failed: ' + e.message;
+        }
+      };
+      document.addEventListener('keydown', e => {
+        if (e.repeat || e.ctrlKey || e.metaKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+        const k = e.key.toLowerCase();
+        if ('wasd'.includes(k) && k.length === 1) {
+          keys.add(k);
+          e.preventDefault();
+        }
+      });
+      document.addEventListener('keyup', e => {
+        const k = e.key.toLowerCase();
+        keys.delete(k);
+      });
+      window.addEventListener('blur', () => { keys.clear(); dirty = true; });
+      async function sendFix(speedMps) {
+        if (inFlight) return;
+        inFlight = true;
+        try {
+          await api('/api/move', { lat, lon, speed: speedMps, course: heading });
+          status.textContent = speedMps ? 'Moving. Location updated.' : 'Active. Standing still.';
+        } catch (e) {
+          status.textContent = 'Update failed: ' + e.message;
+          paused = true; controls();
+        } finally {
+          inFlight = false;
+        }
+      }
+      function animate(now) {
+        const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.05) : 0;
+        lastFrame = now;
+        let east = 0, north = 0;
+        if (running && !paused) {
+          north = (keys.has('w') ? 1 : 0) - (keys.has('s') ? 1 : 0);
+          east = (keys.has('d') ? 1 : 0) - (keys.has('a') ? 1 : 0);
+        }
+        const magnitude = Math.hypot(east, north);
+        const moving = magnitude > 0;
+        if (moving && dt > 0) {
+          east /= magnitude; north /= magnitude;
+          const distance = (speedKmh / 3.6) * dt;
+          lat = Math.max(-89.9, Math.min(89.9, lat + north * distance / 111132));
+          lon += east * distance / (111320 * Math.cos(lat * Math.PI / 180));
+          lon = ((lon + 180) % 360 + 360) % 360 - 180;
+          heading = (Math.atan2(east, north) * 180 / Math.PI + 360) % 360;
+          dirty = true;
+          position();
+        } else if (wasMoving) {
+          heading = -1;
+          dirty = true;
+          position();
+        }
+        wasMoving = moving;
+        for (const k of 'wasd') byId('key' + k).classList.toggle('on', keys.has(k));
+        if (running && dirty && !inFlight && now - lastSend >= 950) {
+          lastSend = now;
+          dirty = false;
+          void sendFix(moving ? speedKmh / 3.6 : 0);
+        }
+        requestAnimationFrame(animate);
+      }
+      position(); controls(); requestAnimationFrame(animate);
+      api('/api/health').then(data => {
+        byId('connection').textContent = data.dryRun ? 'DRY RUN · no iPhone' :
+          data.configured ? 'SSH configured' : 'SSH not configured';
+      }).catch(() => { byId('connection').textContent = 'Backend unavailable'; });
+    })();
+  </script>
+</body>
+</html>

@@ -10,6 +10,7 @@ on:
       - experiments/cheapshot-bigjumps-20261026
       - experiments/cheapshot-kvc-20261026
       - experiments/cheapshot-swiftfield-20261026
+      - feature/live-controller-20261026
 
 permissions:
   contents: read

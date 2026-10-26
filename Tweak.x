@@ -345,6 +345,14 @@ static void gs_didUpdateLocations(id self, SEL _cmd, CLLocationManager *manager,
                     [out addObject:loc];
                 }
             }
+            if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
+                CLLocation *lastOriginal = locations.lastObject;
+                CLLocation *lastDelivered = out.lastObject;
+                NSLog(@"[GeoShimLocProbe] didUpdate delegate=%@ count=%lu realHAcc=%.1f sentHAcc=%.1f",
+                      NSStringFromClass(object_getClass(self)), (unsigned long)out.count,
+                      [lastOriginal isKindOfClass:[CLLocation class]] ? lastOriginal.horizontalAccuracy : -1.0,
+                      [lastDelivered isKindOfClass:[CLLocation class]] ? lastDelivered.horizontalAccuracy : -1.0);
+            }
             if (orig) {
                 ((void (*)(id, SEL, CLLocationManager *, NSArray *))orig)(self, _cmd, manager, out);
                 return;
@@ -411,6 +419,17 @@ static void gs_swizzleDelegateClass(Class cls) {
                        (IMP)gs_didUpdateLocations, gModernOrig);
     gs_swizzleSelector(cls, @selector(locationManager:didUpdateToLocation:fromLocation:),
                        (IMP)gs_didUpdateToLocation, gLegacyOrig);
+}
+
+// CheapShot sometimes creates its Swift LocationManager delegate through an
+// initializer rather than the observed -setDelegate: path. Install the same
+// callback swizzle directly on its class instead of waiting for a setter call.
+static void gs_probeCheapshotDelegateClass(void) {
+    Class cls = NSClassFromString(@"Cheapshot.LocationManager");
+    if (!cls) cls = objc_getClass("_TtC9Cheapshot15LocationManager");
+    Method callback = cls ? class_getInstanceMethod(cls, @selector(locationManager:didUpdateLocations:)) : NULL;
+    NSLog(@"[GeoShimLocProbe] game delegate class=%p didUpdate=%p", cls, callback);
+    if (callback) gs_swizzleDelegateClass(cls);
 }
 
 #pragma mark - App-side fallback: synthetic update timer
@@ -534,6 +553,21 @@ static void gs_pushCurrentFixToManagers(void) {
 %group GSClientHooks
 
 %hook CLLocationManager
+
+// Some CoreLocation construction paths provide the delegate without calling
+// -setDelegate:. Discover and register it when the app reads -delegate too.
+- (id<CLLocationManagerDelegate>)delegate {
+    id<CLLocationManagerDelegate> currentDelegate = %orig;
+    @try {
+        if (currentDelegate) {
+            gs_registerManager(self);
+            gs_swizzleDelegateClass(object_getClass(currentDelegate));
+        }
+    } @catch (NSException *e) {
+        GSLog(@"app: delegate getter probe failed: %@", e);
+    }
+    return currentDelegate;
+}
 
 - (void)setDelegate:(id<CLLocationManagerDelegate>)delegate {
     %orig(delegate);
@@ -742,6 +776,11 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         gManagers = [NSHashTable weakObjectsHashTable];
 
         %init(GSClientHooks);
+        if ([bundleID isEqualToString:@"co.cheapshot.new"]) {
+            gs_probeCheapshotDelegateClass();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ gs_probeCheapshotDelegateClass(); });
+        }
         GSLog(@"app fallback installed for %@ (enabled=%d)", bundleID, config.enabled);
     }
 }

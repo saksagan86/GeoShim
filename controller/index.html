@@ -117,7 +117,7 @@
       const startBtn = byId('start'), pauseBtn = byId('pause'), stopBtn = byId('stop');
       const followBtn = byId('follow'), clearBtn = byId('clearRoute'), autoStop = byId('autoStop');
       let lat = 51.9225, lon = 4.47917;
-      let running = false, paused = false, starting = false, stopping = false, autopilot = false;
+      let running = false, paused = false, starting = false, stopping = false, autopilot = false, finishing = false;
       let speedKmh = 5, lastFrame = 0, lastSend = 0, dirty = false, inFlight = null;
       let wasMoving = false, heading = -1, routeIndex = 0, routeNotice = '';
       const keys = new Set(), waypoints = [];
@@ -234,10 +234,10 @@
       }
       function controls() {
         startBtn.disabled = running || starting || stopping;
-        stopBtn.disabled = !running || starting || stopping;
-        pauseBtn.disabled = !running || starting || stopping;
+        stopBtn.disabled = !running || starting || stopping || finishing;
+        pauseBtn.disabled = !running || starting || stopping || finishing;
         pauseBtn.textContent = paused ? 'Resume' : 'Pause';
-        followBtn.disabled = starting || stopping || (!autopilot && !waypoints.length);
+        followBtn.disabled = starting || stopping || finishing || (!autopilot && !waypoints.length);
         clearBtn.disabled = autopilot || stopping || !waypoints.length;
         autoStop.disabled = autopilot;
         byId('speed').disabled = autopilot;
@@ -408,7 +408,8 @@
             lat = r.lat; lon = r.lon; routeIndex = r.index;
             running = Boolean(r.spoofEnabled);
             autopilot = active;
-            paused = r.state === 'paused' || r.state === 'finishing';
+            finishing = r.state === 'finishing';
+            paused = r.state === 'paused' || finishing;
             heading = -1;
             dirty = false;
             position(); controls();

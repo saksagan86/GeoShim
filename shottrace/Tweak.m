@@ -74,6 +74,86 @@ static NSString *st_fieldSummary(NSData *data) {
     return result;
 }
 
+// Summarize one embedded protobuf field without logging its raw values.
+// In Cheapshot's inbound fire response, the top-level field is 14.
+static NSData *st_embeddedField(NSData *data, uint64_t wantedField) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger length = data.length;
+    NSUInteger offset = 0;
+    NSUInteger fields = 0;
+    while (offset < length && fields++ < 128) {
+        uint64_t key = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) break;
+        uint64_t field = key >> 3;
+        uint64_t wire = key & 7;
+        if (field == 0 || field > 65535) break;
+        if (wire == 0) {
+            uint64_t ignored = 0;
+            if (!st_readVarint(bytes, length, &offset, &ignored)) break;
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger count = wire == 1 ? 8 : 4;
+            if (length - offset < count) break;
+            offset += count;
+        } else if (wire == 2) {
+            uint64_t byteCount = 0;
+            if (!st_readVarint(bytes, length, &offset, &byteCount)) break;
+            if (byteCount > (uint64_t)(length - offset)) break;
+            if (field == wantedField && byteCount <= 4096) {
+                return [data subdataWithRange:NSMakeRange(offset, (NSUInteger)byteCount)];
+            }
+            offset += (NSUInteger)byteCount;
+        } else {
+            break;
+        }
+    }
+    return nil;
+}
+
+static NSString *st_childShapes(NSData *data) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger length = data.length;
+    NSUInteger offset = 0;
+    NSUInteger examined = 0;
+    NSUInteger children = 0;
+    NSMutableString *output = [NSMutableString string];
+    while (offset < length && examined++ < 32 && children < 8) {
+        uint64_t key = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) break;
+        uint64_t field = key >> 3;
+        uint64_t wire = key & 7;
+        if (field == 0 || field > 65535) break;
+        if (wire == 0) {
+            uint64_t ignored = 0;
+            if (!st_readVarint(bytes, length, &offset, &ignored)) break;
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger count = wire == 1 ? 8 : 4;
+            if (length - offset < count) break;
+            offset += count;
+        } else if (wire == 2) {
+            uint64_t byteCount = 0;
+            if (!st_readVarint(bytes, length, &offset, &byteCount)) break;
+            if (byteCount > (uint64_t)(length - offset)) break;
+            if (byteCount > 0 && byteCount <= 512) {
+                NSData *candidate = [data subdataWithRange:
+                       NSMakeRange(offset, (NSUInteger)byteCount)];
+                NSString *shape = st_fieldSummary(candidate);
+                if (![shape isEqualToString:@"unrecognized"]) {
+                    if (children) [output appendString:@";"];
+                    [output appendFormat:@"%llu:{%@}",
+                           (unsigned long long)field, shape];
+                    children++;
+                }
+            }
+            offset += (NSUInteger)byteCount;
+        } else {
+            break;
+        }
+    }
+    return children ? output : @"none";
+}
+
+static volatile uint32_t st_fireShapeCount = 0;
+
 static void st_record(NSString *direction, NSData *data) {
     @try {
         if (![data isKindOfClass:[NSData class]]) return;
@@ -81,6 +161,14 @@ static void st_record(NSString *direction, NSData *data) {
         if (elapsed > 600.0 || data.length == 0 || data.length > 65536) return;
         NSLog(@"[ShotTrace] %@ bytes=%lu fields=%@", direction,
               (unsigned long)data.length, st_fieldSummary(data));
+        if ([direction isEqualToString:@"IN"]) {
+            NSData *fire = st_embeddedField(data, 14);
+            if (fire && __sync_fetch_and_add(&st_fireShapeCount, 1) < 24) {
+                NSLog(@"[ShotTraceFire] IN14 bytes=%lu fields=%@ children=%@",
+                      (unsigned long)fire.length, st_fieldSummary(fire),
+                      st_childShapes(fire));
+            }
+        }
     } @catch (NSException *exception) {
         (void)exception;
         // Diagnostic failure must never interrupt the game.

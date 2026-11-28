@@ -9,13 +9,8 @@ geoshim_CFLAGS = -fobjc-arc -Wall -I..
 geoshim_FRAMEWORKS = Foundation CoreLocation
 geoshim_INSTALL_PATH = /usr/local/bin
 
-# roothide requires these entitlements or the binary runs sandboxed/containerized
-# (entitlements.md): its prefs writes would land in a private container and dyld
-# is denied access to jbroot libraries. ldid -S embeds them.
 geoshim_CODESIGN_FLAGS = -Sentitlements.plist
 
-# Same identifier as the dylib. No prefix define: jbroot() resolves the
-# preferences path at runtime, so the CLI and the dylib agree.
 geoshim_CFLAGS += -DGS_IDENTIFIER='@"xyz.regulad.geoshim"'
 
 ifeq ($(GEOSHIM_DEBUG),1)

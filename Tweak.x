@@ -1,23 +1,3 @@
-// GeoShim - system-wide location substitution.
-//
-// The tweak loads into two kinds of process and splits at load time
-// (gs_isLocationd()):
-//
-//   * locationd (the daemon)  - the primary path. Positions are handed to every
-//     client as an NSSecureCoding keyed archive over XPC, so
-//     -[CLLocation encodeWithCoder:] is the one point where an outbound fix is
-//     serialised. Hooking it there reaches even a client whose own in-process
-//     injection is blacklisted by roothide - the whole reason for the daemon
-//     path. CLVisit is rewritten on the same delivery path.
-//
-//   * an ordinary app (the app-side fallback) - the redundancy path. In apps
-//     that DO permit injection it hooks CLLocationManager directly, which gives
-//     an update timer the daemon cannot (spoofed callbacks even when the real
-//     subsystem is silent). It is gated by the AppFallback pref (on by default,
-//     read at load) and never touches the daemon path.
-//
-// Everything fails open. If any step throws or returns nil, the real location
-// is delivered untouched.
 
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
@@ -34,26 +14,16 @@
 #import "GSConfig.h"
 #import "GSLocationFactory.h"
 
-// From libSandy (com.opa334.libsandy), the roothide fork. Declared inline so no
-// header install is needed; linked via GeoShim_LIBRARIES = sandy. Only the
-// app-side branch calls it.
 extern int libSandy_applyProfile(const char *profileName);
 
 #pragma mark - Process guard
 
-// The filter targets the locationd executable and CLLocationManager-using apps.
-// gs_isLocationd() decides which half of this file installs.
 static BOOL gs_isLocationd(void) {
     const char *name = getprogname();
     return name && strcmp(name, "locationd") == 0;
 }
 
 
-// This diagnostic is restricted to CheapShot 1.7.1. Its decrypted executable
-// branches to a dispatch-after(5 seconds) exit(0) callback when either of the
-// two IOSSecuritySuite checks below evaluates to true. Log the native outcome
-// and return false so we can test that exact hypothesis without editing the
-// app, patching libc exit(), or changing location services.
 #pragma mark - CheapShot IOSSecuritySuite diagnostic
 
 typedef bool (*GSISSCheck)(void);
@@ -73,7 +43,6 @@ static bool gs_issReverseCheck(void) {
 }
 
 static void gs_installCheapshotISSHooks(void) {
-    // Mach-O import underscores are omitted from the runtime dlsym names.
     void *jb = dlsym(RTLD_DEFAULT, "$s16IOSSecuritySuiteAAC13amIJailbrokenSbyFZ");
     void *rev = dlsym(RTLD_DEFAULT, "$s16IOSSecuritySuiteAAC20amIReverseEngineeredSbyFZ");
     NSLog(@"[GeoShimISS] targets jailbreak=%p reverse=%p", jb, rev);
@@ -89,11 +58,6 @@ static void gs_installCheapshotISSHooks(void) {
 
 #pragma mark - Daemon hook (locationd): CLLocation
 
-// We replace the *object* being encoded rather than guessing the archive's key
-// names: build a fully spoofed CLLocation and run the original encoder on it.
-// Whatever keys CLLocation normally writes, it writes for the spoofed object.
-// Done as a manual swizzle (not a %hook) so we can invoke the original IMP
-// against a different target.
 static IMP gEncodeWithCoderOrig = NULL;
 
 static void gs_encodeWithCoder(id self, SEL _cmd, NSCoder *coder) {
@@ -102,9 +66,6 @@ static void gs_encodeWithCoder(id self, SEL _cmd, NSCoder *coder) {
         if (factory.active && [self isKindOfClass:[CLLocation class]]) {
             CLLocation *real = (CLLocation *)self;
 
-            // Only rewrite plausible position fixes. Region/visit archiving and
-            // other internal round-trips of a CLLocation with an invalid
-            // coordinate are left alone.
             if (CLLocationCoordinate2DIsValid(real.coordinate)) {
                 [factory noteRealLocation:real];
                 CLLocation *fake = [factory spoofedLocationFromReal:real];
@@ -142,12 +103,6 @@ static void gs_installDaemonHook(void) {
 
 #pragma mark - Daemon hook (locationd): CLVisit
 
-// CLVisit carries its own coordinate and is delivered by the same keyed-archive
-// path, so a visit-monitoring app would otherwise see the real place. We rewrite
-// the coordinate on a *copy* (never mutating the daemon's own object) and encode
-// that. CLVisit has no public initializer, so we reach the coordinate through
-// its ivar; the offset is discovered at load and the hook is not installed at
-// all if the layout is not what we expect (fail closed -> real visit encoded).
 static IMP gVisitEncodeOrig = NULL;
 static ptrdiff_t gVisitCoordOffset = -1;              // CLLocationCoordinate2D
 static ptrdiff_t gVisitLatOffset = -1, gVisitLonOffset = -1;  // fallback: 2 doubles
@@ -224,10 +179,6 @@ static void gs_installVisitHook(void) {
 
 #pragma mark - Daemon hook (locationd): status responder
 
-// Answers the CLI's liveness ping. The CLI cannot otherwise tell whether this
-// tweak is actually loaded in locationd; `geoshim status` posts a request and
-// waits for us to answer. We pack our live state into the reply name so the CLI
-// learns not just that we are alive but what the daemon itself believes.
 static int gStatusReplyToken = -1;
 
 static void gs_answerStatusRequest(CFNotificationCenterRef center, void *observer,
@@ -239,8 +190,6 @@ static void gs_answerStatusRequest(CFNotificationCenterRef center, void *observe
         if (cfg.enabled)              state |= GS_STATUS_ENABLED;
         if (gEncodeWithCoderOrig)     state |= GS_STATUS_CL_HOOK;
         if (gVisitEncodeOrig)         state |= GS_STATUS_VISIT_HOOK;
-        // Report the coordinate we are actively serving so the CLI/Settings can
-        // assert locationd holds the configured value.
         if (cfg.enabled && CLLocationCoordinate2DIsValid(cfg.coordinate)) {
             uint32_t fp = gs_coord_fingerprint(cfg.coordinate.latitude, cfg.coordinate.longitude);
             state |= ((uint64_t)fp << GS_STATUS_FP_SHIFT);
@@ -253,8 +202,6 @@ static void gs_answerStatusRequest(CFNotificationCenterRef center, void *observe
 }
 
 static void gs_installStatusResponder(void) {
-    // A registration (any kind) is required before notify_set_state accepts the
-    // name; check-registration gives us a token without a callback.
     uint32_t r = notify_register_check(GS_NOTIFY_STATUS_REPLY, &gStatusReplyToken);
     if (r != NOTIFY_STATUS_OK) {
         gStatusReplyToken = -1;
@@ -268,19 +215,12 @@ static void gs_installStatusResponder(void) {
 
 #pragma mark - App-side fallback: shared state
 
-// The delegate class lives in the host app, so its callbacks cannot be %hooked
-// by name. On first sight of a delegate we swizzle its class's callbacks once
-// and remember the original IMP (keyed by a pointer to the class). A synthetic
-// timer per manager delivers spoofed fixes on a cadence so the app still moves
-// when the real subsystem is silent (permission denied, GPS cold, or a poll-only
-// client). All state below is touched only in app processes.
 static dispatch_queue_t gClientQueue = NULL;
 static os_unfair_lock gClientLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSValue *, NSValue *> *gModernOrig = nil;  // Class* -> IMP for didUpdateLocations:
 static NSMutableDictionary<NSValue *, NSValue *> *gLegacyOrig = nil;  // Class* -> IMP for didUpdateToLocation:fromLocation:
 static NSHashTable<CLLocationManager *> *gManagers = nil;            // every manager seen (weak)
 
-// Per-manager associated state.
 static const void *kGSTimerKey = &kGSTimerKey;      // dispatch_source_t
 static const void *kGSLastRealKey = &kGSLastRealKey; // NSNumber (CFAbsoluteTime)
 static const void *kGSWantsKey = &kGSWantsKey;      // NSNumber (BOOL): startUpdatingLocation is active
@@ -325,9 +265,6 @@ static BOOL gs_wantsUpdates(CLLocationManager *m) {
 
 #pragma mark - App-side fallback: delegate swizzles
 
-// Replacement for -locationManager:didUpdateLocations: on the delegate class.
-// Substitutes every CLLocation in the array, then calls the original IMP. When
-// spoofing is off, passes the real array straight through.
 static void gs_didUpdateLocations(id self, SEL _cmd, CLLocationManager *manager, NSArray *locations) {
     IMP orig = gs_lookupOrig(gModernOrig, object_getClass(self));
     @try {
@@ -356,7 +293,6 @@ static void gs_didUpdateLocations(id self, SEL _cmd, CLLocationManager *manager,
     if (orig) ((void (*)(id, SEL, CLLocationManager *, NSArray *))orig)(self, _cmd, manager, locations);
 }
 
-// Replacement for the legacy -locationManager:didUpdateToLocation:fromLocation:.
 static void gs_didUpdateToLocation(id self, SEL _cmd, CLLocationManager *manager,
                                    CLLocation *newLoc, CLLocation *oldLoc) {
     IMP orig = gs_lookupOrig(gLegacyOrig, object_getClass(self));
@@ -380,10 +316,6 @@ static void gs_didUpdateToLocation(id self, SEL _cmd, CLLocationManager *manager
                   (self, _cmd, manager, newLoc, oldLoc);
 }
 
-// Swizzle one selector on a delegate class exactly once, recording the original
-// (own or inherited) IMP so the replacement and the synthetic timer can both
-// reach it. class_replaceMethod adds an own implementation when the class only
-// inherited one; the IMP to keep is then the inherited one captured first.
 static void gs_swizzleSelector(Class cls, SEL sel, IMP replacement, NSMutableDictionary *map) {
     if (!cls) return;
     NSValue *key = [NSValue valueWithPointer:(__bridge void *)cls];
@@ -415,9 +347,6 @@ static void gs_swizzleDelegateClass(Class cls) {
 
 #pragma mark - CheapShot Trace2 latency observer (passive)
 
-// Probe the exact Swift delegate consumed by the game, while forwarding its
-// location array UNMODIFIED to the original implementation. This is deliberately
-// based on Trace2 and does not alter its restart / spoofing behavior.
 static IMP gGameObserverOriginal = NULL;
 static BOOL gGameObserverInstalled = NO;
 static CFAbsoluteTime gGamePrefsChangedAt = 0;
@@ -431,10 +360,6 @@ static double gs_metresFromTarget(CLLocation *loc) {
     return [loc distanceFromLocation:targetLoc];
 }
 
-// Experimental CheapShot-only bypass of the client-side big-jump toggle.
-// The class and property relationship was recovered from the app's Swift
-// field descriptors. Only touch a verified, one-byte BOOL ivar; otherwise
-// leave the game unchanged and emit a bounded diagnostic message.
 static id gs_objectIvarNamed(id owner, const char *name) {
     if (!owner) return nil;
     Class cls = object_getClass(owner);
@@ -450,10 +375,6 @@ static id gs_objectIvarNamed(id owner, const char *name) {
             id val = object_getIvar(owner, ivar);
             if (val) return val;
         }
-        // The iOS 15.5 Swift runtime exposes these verified object fields
-        // through ObjC ivars with an EMPTY type encoding. Their names, byte
-        // offsets and actual classes were confirmed by the live 1.7.1 log.
-        // Never apply this fallback to arbitrary fields or game versions.
         ptrdiff_t offset = ivar_getOffset(ivar);
         BOOL knownReference = type && type[0] == '\0' &&
             ((cls == NSClassFromString(@"Cheapshot.LocationManager") &&
@@ -467,8 +388,6 @@ static id gs_objectIvarNamed(id owner, const char *name) {
             if (raw && (((uintptr_t)raw & 7u) == 0)) return (__bridge id)raw;
         }
     }
-    // Swift NSObject subclasses sometimes keep backing ivars private but remain
-    // key-value compliant. Guard against unrecognized selectors and exceptions.
     if (class_getInstanceMethod(cls, @selector(valueForKey:))) {
         @try {
             return [owner valueForKey:[NSString stringWithUTF8String:name]];
@@ -477,7 +396,6 @@ static id gs_objectIvarNamed(id owner, const char *name) {
     return nil;
 }
 
-// Read-only runtime metadata, emitted once. No coordinates or user data.
 static void gs_inspectJumpChainClasses(void) {
     static BOOL ran = NO;
     if (ran) return;
@@ -530,8 +448,6 @@ static void gs_tryDisableBigJumpsCheck(id locationManager) {
             ivar_getOffset(flag) == 88 &&
             class_getInstanceSize(configClass) >= 89;
         if (!flag || (!objcBool && !swiftBool)) {
-            // KVC is safe only when the class actually implements both methods
-            // and the boolean key can be read. Otherwise fail open.
             if (class_getInstanceMethod(configClass, @selector(valueForKey:)) &&
                 class_getInstanceMethod(configClass, @selector(setValue:forKey:))) {
                 @try {
@@ -641,8 +557,6 @@ static void gs_installGameObserver(void) {
           (void *)gGameObserverOriginal);
 }
 
-// Enumerate ObjC-visible entry points and Swift-stored ivar names; this only
-// inspects metadata and never changes the game's accuracy/speed checks.
 static void gs_inspectGameChecks(void) {
     NSArray<NSString *> *names = @[
         @"Cheapshot.AccuracyLocationChecker",
@@ -674,10 +588,6 @@ static void gs_inspectGameChecks(void) {
 
 #pragma mark - App-side fallback: synthetic update timer
 
-// Deliver one spoofed fix to the manager's delegate, unless a real callback
-// landed within the last 1.5 intervals (so the app is never fed two fixes for
-// one moment). We call the delegate's ORIGINAL IMP directly, so our own
-// delivery is never mistaken for a real one and never re-substituted.
 static void gs_deliverSynthetic(CLLocationManager *manager) {
     GSLocationFactory *factory = [GSLocationFactory shared];
     if (!factory.active) return;
@@ -745,9 +655,6 @@ static void gs_stopTimer(CLLocationManager *manager) {
     }
 }
 
-// Apply the current config to every manager seen so far: start a timer where
-// spoofing is now active and updates are wanted, stop it otherwise. This is what
-// makes a live `geoshim start`/`stop` take effect without relaunching the app.
 static void gs_reconcileManagers(void) {
     BOOL active = [GSLocationFactory shared].active;
     NSArray<CLLocationManager *> *snapshot;
@@ -776,7 +683,6 @@ static void gs_reconcileManagers(void) {
     }
 }
 
-// For apps that poll -location rather than subscribe.
 - (CLLocation *)location {
     CLLocation *real = %orig;
     @try {
@@ -827,8 +733,6 @@ static void gs_reconcileManagers(void) {
     @try {
         gs_registerManager(self);
         if ([GSLocationFactory shared].active) {
-            // One-shot: deliver a spoofed fix shortly if no real one arrives
-            // first (gs_deliverSynthetic self-suppresses if a real fix landed).
             double interval = [GSConfig current].updateInterval;
             CLLocationManager *manager = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -846,10 +750,6 @@ static void gs_reconcileManagers(void) {
 
 #pragma mark - Diagnostic: passive normal-exit trace
 
-// Cheapshot was observed leaving with RBSProcessExitContext|voluntary.  An
-// atexit handler runs on the same thread during a normal exit(), letting us
-// inspect the call stack without patching libc, stopping the exit, or touching
-// the locationd process.  This will NOT fire for _exit(), SIGKILL, or abort().
 static void gs_diagNormalExit(void) {
     @autoreleasepool {
         NSArray<NSString *> *frames = [NSThread callStackSymbols];
@@ -861,18 +761,9 @@ static void gs_diagNormalExit(void) {
 
 #pragma mark - Preferences reload
 
-// Snapshot of the last coordinate/enabled the daemon acted on, so we only bounce
-// locationd when the position or on/off state actually changes.
 static int gDaemonPrevEnabled = -1;
 static double gDaemonPrevLat = 1e9, gDaemonPrevLon = 1e9;
 
-// Live re-delivery through encodeWithCoder: reaches third-party clients, but some
-// first-party consumers (Apple Maps) cache a fix from a path that does not
-// re-serialize and so keep showing the old location. Bouncing locationd forces
-// every client to re-register and re-grab, which is the only reliable way to make
-// a coordinate change take hold everywhere. Guarded to real changes so ordinary
-// prefs edits do not thrash the daemon. SIGKILL matches `killall -9 locationd`;
-// launchd relaunches immediately and the fresh instance reads the new prefs.
 static void gs_restartLocationdIfCoordinateChanged(void) {
     GSConfig *c = [GSConfig current];
     int previousEnabled = gDaemonPrevEnabled;
@@ -884,17 +775,11 @@ static void gs_restartLocationdIfCoordinateChanged(void) {
     gDaemonPrevLat = c.coordinate.latitude;
     gDaemonPrevLon = c.coordinate.longitude;
     if (!changed) return;
-    // In live mode only coordinate updates (while already enabled) avoid the
-    // expensive daemon restart. Stop/start still follows the stable behaviour.
     if (c.enabled && c.continuousMode && previousEnabled == 1) {
         GSLog(@"[GeoShimLive] coordinate reloaded without locationd restart");
         return;
     }
 
-    // Synchronous SIGKILL: no dispatch dependency at all. launchd relaunches a
-    // fresh locationd that reads the new prefs, so every client re-registers and
-    // re-grabs. This is the reliable way to make a change take hold everywhere;
-    // guarded above to real coordinate/enabled changes so we do not thrash.
     GSLog(@"locationd: config changed - SIGKILL self now (launchd relaunches with the new fix)");
     kill(getpid(), SIGKILL);
 }
@@ -911,7 +796,6 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
                   [GSConfig current].enabled,
                   (unsigned long long)[GSConfig current].generation);
         }
-        // Harmless in locationd (no managers were ever registered there).
         gs_reconcileManagers();
         if (gs_isLocationd()) gs_restartLocationdIfCoordinateChanged();
     } @catch (NSException *e) {
@@ -925,14 +809,8 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
     @autoreleasepool {
         BOOL isDaemon = gs_isLocationd();
 
-        // Non-app processes (the geoshim CLI, or any command-line tool that merely
-        // links CoreLocation and so matches the Classes filter) have no main-bundle
-        // identifier and nothing to spoof - register nothing and install nothing,
-        // so they stay completely silent.
         if (!isDaemon && NSBundle.mainBundle.bundleIdentifier.length == 0) return;
 
-        // Only the game under investigation gets an exit handler. All other
-        // apps and locationd follow exactly the normal GeoShim code path.
         if (!isDaemon &&
             [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"co.cheapshot.new"]) {
             int rc = atexit(gs_diagNormalExit);
@@ -955,9 +833,6 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
             gs_installStatusResponder();
 
             GSConfig *config = [GSConfig current];
-            // Seed the change snapshot with what we loaded, so the first prefs
-            // edit is compared against reality rather than triggering a spurious
-            // bounce right after launch.
             gDaemonPrevEnabled = (int)config.enabled;
             gDaemonPrevLat = config.coordinate.latitude;
             gDaemonPrevLon = config.coordinate.longitude;
@@ -967,19 +842,10 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
             return;
         }
 
-        // App process. Lift the sandbox first so the prefs read below (and the
-        // hooks' reads later) can see our plist from inside a sandboxed app;
-        // this must precede the first GSConfig read. Harmless if the app's
-        // sandbox already permits the read or if libSandy is unavailable.
         int sandy = libSandy_applyProfile("GeoShim");
         GSLog(@"app: libSandy_applyProfile(GeoShim) = %d in %@",
               sandy, NSProcessInfo.processInfo.processName);
 
-        // Install the fallback only for apps switched on in the AltList picker,
-        // and only while the master toggle is on (both default per VPNHide's
-        // model: master on, list empty). The gate is read at load; changing it
-        // takes effect on the app's next launch, since an installed %hook cannot
-        // be cleanly removed.
         GSConfig *config = [GSConfig current];
         NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
         if (![config appFallbackEnabledForBundle:bundleID]) {

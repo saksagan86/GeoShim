@@ -178,7 +178,6 @@
         });
       }
       function addPin(p) {
-        // Leaflet click coordinates use "lng"; route API coordinates use "lon".
         const point = { lat: Number(p.lat), lon: Number(p.lon ?? p.lng) };
         if (!Number.isFinite(point.lat) || !Number.isFinite(point.lon)) {
           status.textContent = 'Cannot add pin: invalid map coordinates.';
@@ -600,7 +599,6 @@
           lastRouteStatus = r.state;
           if (!autopilot && !active && !changed) return;
           if (active && !autopilot && Array.isArray(r.points)) {
-            // An active route on the backend overrides a stale browser draft.
             clearPins();
             for (const p of r.points) addPin(p);
           }

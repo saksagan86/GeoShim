@@ -69,7 +69,7 @@
           <button id="pause" disabled>Pause</button>
           <button class="danger" id="stop" disabled>Stop</button>
         </div>
-        <p class="small">Click the map to select a starting point before starting. Start activates GeoShim once; subsequent movement uses live coordinate updates. Stop first closes Cheapshot, then restores GPS.</p>
+        <p class="small">Click the map to select a starting point before starting. Start activates GeoShim once; subsequent movement uses live coordinate updates. Stop closes the configured target process, then restores GPS.</p>
         <p id="status" class="small">Idle</p>
       </section>
       <section class="panel">
@@ -113,17 +113,16 @@
         <p class="small" id="routeProgress">Route distance: 0 km</p>
         <div class="switch">
           <input id="autoStop" type="checkbox" checked>
-          <label for="autoStop">Close Cheapshot, then restore GPS at route end</label>
+          <label for="autoStop">Close target process, then restore GPS at route end</label>
         </div>
-        <p class="small">With this checked, route completion force-closes Cheapshot, verifies it is gone, then restores real GPS. If closure fails, spoofing remains enabled. The Stop button follows the same safe order.</p>
-        <p class="small"><a href="https://cheapshot.pro/map" target="_blank" rel="noopener noreferrer">Open Cheapshot Pro monument map ↗</a> (a separate community map; sign-in may be required for monuments).</p>
+        <p class="small">When enabled, route completion closes the configured target process before restoring GPS. If closure cannot be verified, location substitution remains enabled.</p>
       </section>
       <section class="panel">
         <h2>Coordinates</h2>
         <p class="coordinates" id="coords">51.9225000, 4.4791700</p>
         <p class="small" id="heading">Direction: stopped</p>
         <button id="center">Center map</button>
-        <p class="small">Local tool for development and controlled GPS testing. Games may reject or log simulated locations; successful delivery is not guaranteed.</p>
+        <p class="small">Local interface for development and location testing.</p>
       </section>
     </aside>
   </main>

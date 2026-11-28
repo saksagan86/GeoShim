@@ -40,17 +40,12 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
 
 @implementation GSConfig
 
-// A config that spoofs nothing. Every parse failure lands here, so a missing,
-// truncated or unreadable plist fails open: the host app sees real locations.
 + (instancetype)disabledConfig {
     GSConfig *c = [[GSConfig alloc] init];
     c.enabled = NO;
     c.continuousMode = NO;
     c.motionSpeedMps = 0.0;
     c.motionCourseDeg = -1.0;
-    // Default ON: the app-side gate is on even when the plist is missing or
-    // unreadable, so the fallback hooks still install (they stay inert while
-    // Enabled is NO). Only an explicit AppFallback=false turns them off.
     c.appFallback = YES;
     c.disabledBundles = @[];
     c.coordinate = kCLLocationCoordinate2DInvalid;
@@ -76,9 +71,6 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
         c.motionCourseDeg = -1.0;
     c.appFallback = gs_bool(d, @"AppFallback", YES);
 
-    // DisabledBundles: the AltList picker writes an array of bundle-id strings
-    // (the apps the normally-on fallback is switched OFF for). Filter to strings
-    // so a malformed plist cannot inject non-strings.
     id bundles = d[@"DisabledBundles"];
     if ([bundles isKindOfClass:[NSArray class]]) {
         NSMutableArray<NSString *> *clean = [NSMutableArray array];
@@ -119,7 +111,6 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
 - (BOOL)appFallbackEnabledForBundle:(NSString *)bundleIdentifier {
     if (!self.appFallback) return NO;
     if (bundleIdentifier.length == 0) return NO;
-    // Normally-on: covered unless explicitly excluded.
     return ![self.disabledBundles containsObject:bundleIdentifier];
 }
 
@@ -128,8 +119,6 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
         NSString *path = GS_PREFS_PATH;
         NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
         if (!d) {
-            // Absent plist is the normal state before first use. An unreadable
-            // one usually means the sandbox is blocking the read - see README.
             GSLog(@"config: no readable plist at %@", path);
             return [self disabledConfig];
         }
@@ -146,7 +135,6 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
     os_unfair_lock_unlock(&gGSConfigLock);
     if (c) return c;
 
-    // First use: load outside the lock, then publish.
     GSConfig *loaded = [self loadFromDisk];
     os_unfair_lock_lock(&gGSConfigLock);
     if (!gGSCurrent) gGSCurrent = loaded;

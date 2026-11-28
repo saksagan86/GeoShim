@@ -1,9 +1,3 @@
-// geoshim - writes the preferences plist and pokes the tweak.
-//
-// All of the logic lives in the dylib. This tool only edits state, posts the
-// Darwin notification that makes the change take effect without a respring, and
-// (for `status`) pings locationd to confirm the tweak is live and serving the
-// configured coordinate. Static spoofing only.
 
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
@@ -49,8 +43,6 @@ static NSMutableDictionary *readPrefs(void) {
     return existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
 }
 
-// The dylib reads this file from inside sandboxed apps running as mobile, so
-// a root-owned 0600 plist would be invisible to every one of them.
 static BOOL makeReadableByMobile(NSString *path) {
     if (chmod(path.UTF8String, 0644) != 0) return NO;
     if (geteuid() == 0) chown(path.UTF8String, kMobileUID, kMobileGID);
@@ -128,7 +120,6 @@ static int commandStart(NSArray<NSString *> *args) {
         }
     }
 
-    // Re-running start without coordinates resumes the last ones.
     if (!haveLat && !prefs[@"Latitude"]) { fprintf(stderr, "geoshim: -x <lat> is required\n"); return 1; }
     if (!haveLon && !prefs[@"Longitude"]) { fprintf(stderr, "geoshim: -y <lon> is required\n"); return 1; }
 
@@ -163,8 +154,6 @@ static BOOL parseFiniteDouble(NSString *text, double *out) {
     return YES;
 }
 
-// Update coordinates without bouncing locationd. This only works after a
-// normal 'geoshim start' has enabled spoofing on the device.
 static int commandMove(NSArray<NSString *> *args) {
     NSMutableDictionary *prefs = readPrefs();
     if (![prefs[@"Enabled"] boolValue]) {
@@ -220,9 +209,6 @@ static int commandStop(void) {
     return 0;
 }
 
-// The master switch for the app-side fallback. Independent of Enabled and of the
-// per-app DisabledBundles exclusion list (chosen in Settings): with this off, no
-// app installs the in-process hooks regardless of the picker. On by default.
 static int commandFallback(NSArray<NSString *> *args) {
     if (args.count < 1) {
         fprintf(stderr, "geoshim: usage: geoshim fallback <on|off>\n");
@@ -244,11 +230,6 @@ static int commandFallback(NSArray<NSString *> *args) {
     return 0;
 }
 
-// Ping the copy of the tweak inside locationd and wait briefly for it to answer.
-// Returns YES if it replied (and fills *stateOut with the packed GS_STATUS_*
-// word); NO means the daemon hook is not loaded or not responding. This is the
-// only way the CLI can tell the tweak is actually live, rather than just echoing
-// the plist it wrote.
 static BOOL pingDaemon(uint64_t *stateOut, double timeoutSec) {
     int token = -1;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -270,9 +251,6 @@ static BOOL pingDaemon(uint64_t *stateOut, double timeoutSec) {
     return responded;
 }
 
-// Everything the GUI needs, computed once here so the state interpretation
-// (ping, hook bits, coordinate fingerprint match) lives in one place. `serving`
-// means the daemon is enabled AND its live coordinate matches the plist.
 static NSDictionary *statusSnapshot(void) {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:GS_PREFS_PATH];
     uint64_t st = 0;
@@ -290,7 +268,6 @@ static NSDictionary *statusSnapshot(void) {
         uint32_t reported = (uint32_t)((st >> GS_STATUS_FP_SHIFT) & GS_STATUS_FP_MASK);
         serving = (reported == expected);
     }
-    // Effective enabled: what the daemon reports if it is live, else the plist.
     BOOL enabled = alive ? daemonEnabled : [prefs[@"Enabled"] boolValue];
 
     return @{
@@ -318,7 +295,6 @@ static int commandStatus(NSArray<NSString *> *args) {
 
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:GS_PREFS_PATH];
 
-    // Live daemon check first: this actually contacts locationd.
     uint64_t st = 0;
     if (pingDaemon(&st, 0.7)) {
         printf("daemon:      responding (locationd hook is live)\n");
@@ -326,8 +302,6 @@ static int commandStatus(NSArray<NSString *> *args) {
         printf("  cllocation hook: %s\n", (st & GS_STATUS_CL_HOOK) ? "installed" : "MISSING");
         printf("  visit hook:      %s\n", (st & GS_STATUS_VISIT_HOOK) ? "installed" : "missing");
 
-        // Assert locationd is serving the coordinate we configured: compare the
-        // fingerprint the daemon reported against the one from the plist.
         if ((st & GS_STATUS_ENABLED) && prefs && [prefs[@"Enabled"] boolValue]) {
             double lat = [prefs[@"Latitude"] doubleValue];
             double lon = [prefs[@"Longitude"] doubleValue];

@@ -1,4 +1,3 @@
-// Local-only GeoShim map controller and autopilot server, Node.js 20+.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -70,7 +69,6 @@ function execute(command, args = []) {
   });
 }
 
-// Serialize GPS writes: a late move must never overwrite a successful stop.
 let commandQueue = Promise.resolve();
 function enqueueTask(task) {
   const operation = commandQueue.catch(() => {}).then(task);
@@ -81,8 +79,6 @@ function enqueue(command, args = []) {
   return enqueueTask(() => execute(command, args));
 }
 
-// The game must be terminated before real GPS is restored. If termination
-// cannot be verified, leave spoofing enabled and report an error.
 function rawSSH(argv) {
   if (DRY_RUN) return Promise.resolve({ code: argv.includes('-0') ? 1 : 0, stdout: '', stderr: '' });
   if (!TARGET) return Promise.reject(Error('Set GEOSHIM_SSH_TARGET first'));
@@ -135,9 +131,6 @@ function fixArgs(lat, lon, speed = 0, course = -1) {
   const latitude = numeric(lat, -90, 90, 'latitude');
   const longitude = numeric(lon, -180, 180, 'longitude');
   const velocity = numeric(speed, 0, 100, 'speed');
-  // iPhone CLI accepts -1 (unknown), or a heading in [0, 360).
-  // A bearing just below north can round from 359.99999999 to 360.0000000,
-  // which the CLI rejects. Normalize *after* rounding too.
   if (course !== -1) numeric(course, 0, 360, 'course');
   const rounded = course === -1 ? -1 : Math.round((course % 360) * 1e7) / 1e7;
   const safeCourse = (rounded >= 360 ? 0 : rounded).toFixed(7);
@@ -242,7 +235,6 @@ async function routeTick() {
     const dt = Math.max(0, Math.min((now - r.lastAt) / 1000, 2));
     r.lastAt = now;
     const course = stepPosition(r, (r.speedKmh / 3.6) * dt);
-    // State may have changed while waiting for the previous SSH operation.
     if (r.state !== 'running') return;
     await enqueue('move', fixArgs(r.lat, r.lon, r.speedKmh / 3.6, course));
     if (r.state !== 'running') return;

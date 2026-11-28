@@ -1,29 +1,23 @@
-# ShotTrace (experimental, read-only)
+# ShotTrace
 
-Independent diagnostic tweak for the jailbroken iPhone 11 running Cheapshot.
-GeoShim is unchanged.
+An independent, read-only diagnostic component for observing selected protocol metadata.
 
-- Hooks SRWebSocket sendData:error: and Cheapshot SocketManager's binary receive callback.
-- Calls original functions first and never modifies transmitted or received data.
-- Records only direction, byte length, and top-level protobuf field numbers, wire types, and lengths.
-- Does NOT log payload bytes, values, tokens, item identifiers, coordinates or user IDs.
-- Limited to the Cheapshot executable and the first 10 minutes after each launch.
-- No inventory, damage or gameplay modifications.
+## Behavior
 
-## Install and test
+- Records message direction, byte length, and selected protocol field metadata.
+- Does not record raw payload bytes, authentication tokens, user identifiers, or coordinates.
+- Observes messages for a bounded interval after the configured target process starts.
+- Operates separately from GeoShim.
 
-Build using the "Build ShotTrace (read-only)" workflow on the
-diagnostics/shottrace-readonly-20261026 branch. Download the deb
-from its GitHub Actions artifact and install it using Sileo.
-Fully close and reopen Cheapshot. GeoShim need not be reinstalled.
+## Build and install
 
-Read [ShotTrace] lines from your existing iOS log viewer while
-performing one normal shot, one mod equip, then another shot.
-The expected installation logs are:
-- [ShotTrace] outbound installed=1
-- [ShotTrace] inbound installed=1
+Use the `Build ShotTrace (read-only)` GitHub Actions workflow. Download its `.deb` artifact and install it through the package manager on a compatible device.
 
-If a hook shows 0, send the init lines. Do not assume that the
-observer worked. The binary format may be wrapped or compressed.
+Restart the target application after installation. Check for the following startup logs:
 
-To remove, uninstall ShotTrace using Sileo and relaunch Cheapshot.
+```
+[ShotTrace] outbound installed=1
+[ShotTrace] inbound installed=1
+```
+
+An installation result of `0` means that the corresponding observer did not attach. Remove the ShotTrace package through the package manager when no longer needed.

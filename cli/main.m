@@ -35,7 +35,7 @@ static void usage(void) {
         "\n"
         "options:\n"
         "  --source-info <nil|clean|passthrough>  how CLLocation.sourceInformation reads\n"
-        "  --jitter <metres>                      per-update coordinate uncertainty (default 2)\n"
+        "  --jitter <metres>                      per-axis stationary noise sigma (default 0.6)\n"
         "  --interval <seconds>                   app-side synthetic update cadence (default 1)\n"
         "  --no-synthesize                        only substitute real callbacks (app side)\n"
         "  --debug-log-real                       log genuine fixes (debug builds only)\n"
@@ -144,7 +144,7 @@ static int commandStart(NSArray<NSString *> *args) {
     prefs[@"MotionSpeedMps"] = @0.0;
     prefs[@"MotionCourseDeg"] = @(-1.0);
     if (!prefs[@"SourceInfoMode"]) prefs[@"SourceInfoMode"] = @"nil";
-    if (!prefs[@"JitterMetres"]) prefs[@"JitterMetres"] = @2.0;
+    if (!prefs[@"JitterMetres"]) prefs[@"JitterMetres"] = @0.6;
     if (!prefs[@"UpdateIntervalSec"]) prefs[@"UpdateIntervalSec"] = @1.0;
 
     if (!writePrefs(prefs)) return 1;
@@ -358,7 +358,7 @@ static int commandStatus(NSArray<NSString *> *args) {
     printf("altitude:    %.1f m\n", [prefs[@"Altitude"] doubleValue]);
     printf("source info: %s\n", [prefs[@"SourceInfoMode"] ?: @"nil" UTF8String]);
     printf("continuous:  %s\n", [prefs[@"ContinuousMode"] boolValue] ? "yes" : "no");
-    printf("jitter:      %.1f m (uncertainty)\n", [prefs[@"JitterMetres"] ?: @2.0 doubleValue]);
+    printf("jitter:      %.1f m (uncertainty)\n", [prefs[@"JitterMetres"] ?: @0.6 doubleValue]);
     printf("interval:    %.2f s\n", [prefs[@"UpdateIntervalSec"] ?: @1.0 doubleValue]);
     printf("synthesize:  %s\n",
            (prefs[@"SynthesizeUpdates"] == nil || [prefs[@"SynthesizeUpdates"] boolValue]) ? "yes" : "no");

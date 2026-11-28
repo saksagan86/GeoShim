@@ -12,6 +12,7 @@ on:
       - experiments/cheapshot-swiftfield-20261026
       - feature/live-controller-20261026
       - feature/route-autopilot-20261026
+      - diagnostics/shottrace-readonly-20261026
 
 permissions:
   contents: read

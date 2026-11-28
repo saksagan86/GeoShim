@@ -56,7 +56,7 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
     c.coordinate = kCLLocationCoordinate2DInvalid;
     c.altitude = 0.0;
     c.sourceInfoMode = GSSourceInfoModeNil;
-    c.jitterMetres = 2.0;
+    c.jitterMetres = 0.6;
     c.updateInterval = 1.0;
     c.synthesizeUpdates = YES;
     c.logRealFixes = NO;
@@ -107,7 +107,7 @@ static NSString *gs_string(NSDictionary *d, NSString *key, NSString *fallback) {
         c.sourceInfoMode = GSSourceInfoModeNil;
     }
 
-    c.jitterMetres = fmax(0.0, fmin(50.0, gs_number(d, @"JitterMetres", 2.0)));
+    c.jitterMetres = fmax(0.0, fmin(50.0, gs_number(d, @"JitterMetres", 0.6)));
     c.updateInterval = fmax(0.1, fmin(60.0, gs_number(d, @"UpdateIntervalSec", 1.0)));
     c.synthesizeUpdates = gs_bool(d, @"SynthesizeUpdates", YES);
     c.logRealFixes = gs_bool(d, @"LogRealFixes", NO);

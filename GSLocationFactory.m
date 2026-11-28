@@ -208,6 +208,11 @@ static double gs_clamp(double v, double lo, double hi) {
     double _hAcc;
     double _vAcc;
     double _altWalk;   // barometric drift around the configured altitude
+    // Correlated location noise state. Guarded by _lock.
+    double _jitterNorth, _jitterEast, _jitterSigma;
+    CLLocationCoordinate2D _jitterBase;
+    NSDate *_lastJitterAt;
+    BOOL _hasJitterState;
     CLLocation *_lastReal;
     NSDate *_lastRealLogged;
     CLLocationSourceInformation *_cleanSourceInfo;
@@ -317,16 +322,39 @@ static double gs_clamp(double v, double lo, double hi) {
 
         if (!CLLocationCoordinate2DIsValid(base)) return nil;
 
-        // Real GPS never returns the identical coordinate twice. The jitter (the
-        // configurable uncertainty) keeps the fix wandering by a few metres.
+        // Smooth correlated jitter. Sigma is the stationary per-axis standard
+        // deviation; consecutive fixes are correlated over roughly 8 seconds.
+        // When moving via WASD/route pins, keep the noise state across updates
+        // instead of generating a fresh random jump at every new coordinate.
         double jitter = config.jitterMetres;
         CLLocationCoordinate2D coord = base;
+        os_unfair_lock_lock(&_lock);
         if (jitter > 0.0) {
-            coord = gs_offsetMetres(base, gs_gaussian(0.0, jitter), gs_gaussian(0.0, jitter));
+            BOOL reset = !_hasJitterState || jitter != _jitterSigma ||
+                (!config.continuousMode &&
+                 (base.latitude != _jitterBase.latitude ||
+                  base.longitude != _jitterBase.longitude));
+            if (reset) {
+                _jitterNorth = gs_gaussian(0.0, jitter);
+                _jitterEast = gs_gaussian(0.0, jitter);
+                _hasJitterState = YES;
+            } else {
+                NSTimeInterval elapsed = _lastJitterAt ? [now timeIntervalSinceDate:_lastJitterAt] : 0.0;
+                elapsed = gs_clamp(elapsed, 0.0, 30.0);
+                double retention = exp(-elapsed / 8.0);
+                double innovation = jitter * sqrt(fmax(0.0, 1.0 - retention * retention));
+                _jitterNorth = retention * _jitterNorth + gs_gaussian(0.0, innovation);
+                _jitterEast = retention * _jitterEast + gs_gaussian(0.0, innovation);
+            }
+            _jitterBase = base;
+            _jitterSigma = jitter;
+            _lastJitterAt = now;
+            coord = gs_offsetMetres(base, _jitterNorth, _jitterEast);
+        } else {
+            _hasJitterState = NO;
+            _lastJitterAt = nil;
         }
         if (!CLLocationCoordinate2DIsValid(coord)) coord = base;
-
-        os_unfair_lock_lock(&_lock);
 
         // Accuracy wanders as a random walk rather than jumping around
         // uniformly, which is how a real receiver behaves as its solution

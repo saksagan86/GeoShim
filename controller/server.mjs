@@ -331,7 +331,7 @@ http.createServer(async (req, res) => {
       const body = await jsonBody(req);
       const xy = coord(body.lat, body.lon);
       const args = path === '/api/start'
-        ? ['-x', numeric(xy.lat, -90, 90, 'latitude'), '-y', numeric(xy.lon, -180, 180, 'longitude')]
+        ? ['-x', numeric(xy.lat, -90, 90, 'latitude'), '-y', numeric(xy.lon, -180, 180, 'longitude'), '--jitter', '0.6']
         : fixArgs(xy.lat, xy.lon, body.speed ?? 0, body.course ?? -1);
       return respond(res, 200, {
         ok: true,

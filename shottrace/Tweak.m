@@ -1,7 +1,3 @@
-// ShotTrace: read-only and time-limited protocol metadata observer.
-// Never records message contents, authentication data, identifiers,
-// coordinates or values. Only top-level protobuf field numbers and lengths.
-// This package is completely independent of GeoShim.
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
@@ -74,9 +70,6 @@ static NSString *st_fieldSummary(NSData *data) {
     return result;
 }
 
-// Unified read-only protocol observer. Classifications are hypotheses based on
-// top-level protobuf tags, never game-side mutations or protocol replacements.
-// Raw strings, identifiers, coordinates and binary payloads are never logged.
 enum {
     STTag13 = 1u << 0, STTag14 = 1u << 1, STTag18 = 1u << 2,
     STTag21 = 1u << 3, STTag23 = 1u << 4, STTag41 = 1u << 5,
@@ -135,9 +128,6 @@ static uint32_t st_fieldBits(NSData *data) {
     return flags;
 }
 
-// A bounded, three-level decoder. Strings/binary subfields are only displayed
-// by length. Small varints are displayed only in inbound fire result messages,
-// as candidate gameplay values, never as confirmed damage numbers.
 static NSString *st_protoTree(const uint8_t *bytes, NSUInteger length,
                                NSUInteger depth, BOOL showSmallNumbers) {
     if (!bytes || !length || length > 4096) return @"omitted";
@@ -256,27 +246,20 @@ static void st_record(NSString *direction, NSData *data) {
               st_fieldSummary(data), tree);
     } @catch (NSException *exception) {
         (void)exception;
-        // Never interrupt game processing due to diagnostic failure.
     }
 }
 
-// Always forward original arguments, return value and payload unchanged.
 static BOOL st_sendData(id receiver, SEL command, NSData *data, NSError **error) {
     BOOL result = st_sendOriginal(receiver, command, data, error);
     if (result) st_record(@"OUT", data);
     return result;
 }
 
-// Observe binary frames at the SocketRocket transport boundary, independent of
-// the Swift delegate implementation. The original frame handler always runs first.
-// Binary opcode=2 is defined by RFC 6455; control and text frames are ignored.
 static void st_incomingFrame(id receiver, SEL command, NSData *data, uint8_t opcode) {
     st_frameOriginal(receiver, command, data, opcode);
     if (opcode == 2) st_record(@"IN", data);
 }
 
-// This private selector is version-dependent. Confirm its ABI at runtime and
-// refuse to install rather than risk a mismatched hook or a game crash.
 static BOOL st_frameSignatureMatches(Method method) {
     if (!method || method_getNumberOfArguments(method) != 4) return NO;
     char *result = method_copyReturnType(method);

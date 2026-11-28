@@ -13,6 +13,7 @@ on:
       - feature/live-controller-20261026
       - feature/route-autopilot-20261026
       - diagnostics/shottrace-readonly-20261026
+      - feature/jitter-iphone15pro-20261128
 
 permissions:
   contents: read

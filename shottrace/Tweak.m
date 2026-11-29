@@ -300,6 +300,54 @@ static void st_scanJB(const uint8_t *bytes, NSUInteger length,
     }
 }
 
+// Structure dump of the first few large OUTBOUND messages (handshake/client-info),
+// to locate the device_jailbreak field by number and value. Field numbers and
+// small varints (booleans / small ints: 0..1024) are shown; strings and byte
+// blobs are shown by LENGTH ONLY, so identifiers, tokens and coordinates are
+// never revealed. GeoShim already forces amIJailbroken == false, so whichever
+// field carries the jailbreak bool tells us the source by its value.
+static volatile uint32_t st_dumpCount = 0;
+
+static NSString *st_dumpTree(const uint8_t *bytes, NSUInteger length, NSUInteger depth) {
+    if (!bytes || !length || length > 20000) return @"omitted";
+    NSUInteger offset = 0, fields = 0;
+    NSMutableString *out = [NSMutableString string];
+    while (offset < length && fields < 40 && out.length < 1400) {
+        uint64_t key = 0, value = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) break;
+        uint64_t field = key >> 3, wire = key & 7;
+        if (!field || field > 65535) break;
+        if (fields++) [out appendString:@","];
+        if (wire == 0) {
+            if (!st_readVarint(bytes, length, &offset, &value)) break;
+            if (value <= 1024) [out appendFormat:@"%llu=%llu",
+                                (unsigned long long)field, (unsigned long long)value];
+            else [out appendFormat:@"%llu=v", (unsigned long long)field];
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger c = (wire == 1) ? 8 : 4;
+            if (c > length - offset) break;
+            offset += c;
+            [out appendFormat:@"%llu=f%lu", (unsigned long long)field, (unsigned long)c];
+        } else if (wire == 2) {
+            if (!st_readVarint(bytes, length, &offset, &value)) break;
+            if (value > (uint64_t)(length - offset)) break;
+            NSString *sub = nil;
+            if (depth && value) {
+                sub = st_dumpTree(bytes + offset, (NSUInteger)value, depth - 1);
+                if ([sub isEqualToString:@"unrecognized"] ||
+                    [sub isEqualToString:@"omitted"]) sub = nil;
+            }
+            if (sub) [out appendFormat:@"%llu={%@}", (unsigned long long)field, sub];
+            else [out appendFormat:@"%llu=b(%llu)",
+                  (unsigned long long)field, (unsigned long long)value];
+            offset += (NSUInteger)value;
+        } else {
+            break;
+        }
+    }
+    return out.length ? out : @"unrecognized";
+}
+
 static void st_record(NSString *direction, NSData *data) {
     @try {
         if (![data isKindOfClass:[NSData class]]) return;
@@ -308,6 +356,14 @@ static void st_record(NSString *direction, NSData *data) {
 
         BOOL inbound = [direction isEqualToString:@"IN"];
         if (!inbound) st_scanJB((const uint8_t *)data.bytes, data.length, 6, @"r");
+        if (!inbound && data.length >= 200) {
+            uint32_t dn = __sync_add_and_fetch(&st_dumpCount, 1);
+            if (dn <= 8) {
+                NSLog(@"[ShotTraceJB] OUT dump #%u bytes=%lu %@", dn,
+                      (unsigned long)data.length,
+                      st_dumpTree((const uint8_t *)data.bytes, data.length, 8));
+            }
+        }
         STEvent kind = st_eventKind(inbound, st_fieldBits(data));
         uint32_t count = __sync_add_and_fetch(&st_eventCounts[kind], 1);
         if (!st_shouldLog(kind, count)) return;

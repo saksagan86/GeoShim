@@ -348,6 +348,33 @@ static NSString *st_dumpTree(const uint8_t *bytes, NSUInteger length, NSUInteger
     return out.length ? out : @"unrecognized";
 }
 
+// Whole-buffer raw signature scan, independent of protobuf parsing so it is NOT
+// blinded by a mid-message parse break. Wire_DeviceJailbreak is a sub-message
+// {field#1 : small varint}. On the wire a sub-message field is <wire2 tag><len>
+// <payload>; here payload begins 08 <val>. We log every such candidate's outer
+// field number, length and the field#1 value -- only numbers, never bytes.
+// GeoShim forces amIJailbroken == false, so a device-cluster node showing
+// field1=1 is NOT from amIJailbroken (it comes from the game's own service).
+static void st_rawScanJB(const uint8_t *b, NSUInteger n) {
+    if (!b || n < 4) return;
+    uint32_t hits = 0;
+    for (NSUInteger i = 2; i + 1 < n && hits < 40; i++) {
+        if (b[i] == 0x08 && b[i + 1] < 0x80) {      // inner field#1, single-byte varint
+            uint8_t lenByte = b[i - 1];
+            uint8_t tag = b[i - 2];
+            if (lenByte >= 2 && lenByte <= 40 && (tag & 7) == 2) {
+                NSLog(@"[ShotTraceJB] RAW @%lu outerField=%llu len=%u field1=%u",
+                      (unsigned long)i, (unsigned long long)(tag >> 3),
+                      lenByte, b[i + 1]);
+                hits++;
+            }
+        }
+    }
+    if (!hits)
+        NSLog(@"[ShotTraceJB] RAW: no {field1=varint} sub-msg in %lu bytes",
+              (unsigned long)n);
+}
+
 static void st_record(NSString *direction, NSData *data) {
     @try {
         if (![data isKindOfClass:[NSData class]]) return;
@@ -362,6 +389,7 @@ static void st_record(NSString *direction, NSData *data) {
                 NSLog(@"[ShotTraceJB] OUT dump #%u bytes=%lu %@", dn,
                       (unsigned long)data.length,
                       st_dumpTree((const uint8_t *)data.bytes, data.length, 8));
+                st_rawScanJB((const uint8_t *)data.bytes, data.length);
             }
         }
         STEvent kind = st_eventKind(inbound, st_fieldBits(data));

@@ -237,6 +237,69 @@ static BOOL st_shouldLog(STEvent kind, uint32_t count) {
     return count <= 50;
 }
 
+// --- Read-only DeviceJailbreak source probe (added) ---------------------------
+// Wire_DeviceJailbreak is a SwiftProtobuf sub-message wrapping a single bool.
+// On the wire it is a length-delimited field whose payload is empty (bool == false,
+// proto3 omits defaults) or exactly {field#1 varint == 0/1}. This walks the
+// OUTBOUND tree and logs only the field-number PATH and that one bool. It never
+// logs identifiers, tokens, coordinates or any other field. GeoShim already forces
+// IOSSecuritySuite.amIJailbroken == false, so any node that logs bool1=1(TRUE) is
+// NOT fed by amIJailbroken -> it comes from the game's own JailbreakDetectionService.
+static volatile uint32_t st_jbScanCount = 0;
+
+static void st_scanJB(const uint8_t *bytes, NSUInteger length,
+                      NSUInteger depth, NSString *path) {
+    if (!bytes || depth == 0 || length == 0 || length > 16384) return;
+    NSUInteger offset = 0;
+    NSUInteger guard = 0;
+    while (offset < length && guard++ < 512) {
+        uint64_t key = 0, value = 0;
+        if (!st_readVarint(bytes, length, &offset, &key)) return;
+        uint64_t field = key >> 3;
+        uint64_t wire = key & 7;
+        if (!field || field > 65535) return;
+        if (wire == 0) {
+            if (!st_readVarint(bytes, length, &offset, &value)) return;
+        } else if (wire == 1 || wire == 5) {
+            NSUInteger c = (wire == 1) ? 8 : 4;
+            if (c > length - offset) return;
+            offset += c;
+        } else if (wire == 2) {
+            if (!st_readVarint(bytes, length, &offset, &value)) return;
+            if (value > (uint64_t)(length - offset)) return;
+            const uint8_t *sub = bytes + offset;
+            NSUInteger subLen = (NSUInteger)value;
+            NSString *childPath =
+                [NSString stringWithFormat:@"%@.%llu", path, (unsigned long long)field];
+            if (subLen <= 2) {
+                int boolVal = -1;          // -1 == empty payload (bool == false/absent)
+                BOOL shaped = YES;
+                if (subLen != 0) {
+                    NSUInteger so = 0; uint64_t sk = 0, sv = 0;
+                    if (st_readVarint(sub, subLen, &so, &sk) && sk == 8 &&
+                        st_readVarint(sub, subLen, &so, &sv) && so == subLen && sv <= 1) {
+                        boolVal = (int)sv;
+                    } else {
+                        shaped = NO;       // some other tiny field, not our shape
+                    }
+                }
+                if (shaped) {
+                    uint32_t n = __sync_add_and_fetch(&st_jbScanCount, 1);
+                    if (n <= 60) {
+                        NSLog(@"[ShotTraceJB] OUT path=%@ len=%lu bool1=%@",
+                              childPath, (unsigned long)subLen,
+                              boolVal < 0 ? @"absent" : (boolVal ? @"1(TRUE)" : @"0"));
+                    }
+                }
+            }
+            st_scanJB(sub, subLen, depth - 1, childPath);
+            offset += subLen;
+        } else {
+            return;
+        }
+    }
+}
+
 static void st_record(NSString *direction, NSData *data) {
     @try {
         if (![data isKindOfClass:[NSData class]]) return;
@@ -244,6 +307,7 @@ static void st_record(NSString *direction, NSData *data) {
         if (elapsed > 600.0 || data.length == 0 || data.length > 65536) return;
 
         BOOL inbound = [direction isEqualToString:@"IN"];
+        if (!inbound) st_scanJB((const uint8_t *)data.bytes, data.length, 6, @"r");
         STEvent kind = st_eventKind(inbound, st_fieldBits(data));
         uint32_t count = __sync_add_and_fetch(&st_eventCounts[kind], 1);
         if (!st_shouldLog(kind, count)) return;

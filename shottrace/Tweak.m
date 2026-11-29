@@ -358,20 +358,21 @@ static NSString *st_dumpTree(const uint8_t *bytes, NSUInteger length, NSUInteger
 static void st_rawScanJB(const uint8_t *b, NSUInteger n) {
     if (!b || n < 4) return;
     uint32_t hits = 0;
-    for (NSUInteger i = 2; i + 1 < n && hits < 40; i++) {
-        if (b[i] == 0x08 && b[i + 1] < 0x80) {      // inner field#1, single-byte varint
+    for (NSUInteger i = 2; i + 1 < n && hits < 60; i++) {
+        // inner field #1/#2/#3 as a single-byte varint (tags 0x08/0x10/0x18)
+        if ((b[i] == 0x08 || b[i] == 0x10 || b[i] == 0x18) && b[i + 1] < 0x80) {
             uint8_t lenByte = b[i - 1];
             uint8_t tag = b[i - 2];
             if (lenByte >= 2 && lenByte <= 40 && (tag & 7) == 2) {
-                NSLog(@"[ShotTraceJB] RAW @%lu outerField=%llu len=%u field1=%u",
+                NSLog(@"[ShotTraceJB] RAW @%lu outerField=%llu len=%u innerField=%u val=%u",
                       (unsigned long)i, (unsigned long long)(tag >> 3),
-                      lenByte, b[i + 1]);
+                      lenByte, (unsigned)(b[i] >> 3), b[i + 1]);
                 hits++;
             }
         }
     }
     if (!hits)
-        NSLog(@"[ShotTraceJB] RAW: no {field1=varint} sub-msg in %lu bytes",
+        NSLog(@"[ShotTraceJB] RAW: no {field1/2/3=varint} sub-msg in %lu bytes",
               (unsigned long)n);
 }
 
@@ -383,12 +384,13 @@ static void st_record(NSString *direction, NSData *data) {
 
         BOOL inbound = [direction isEqualToString:@"IN"];
         if (!inbound) st_scanJB((const uint8_t *)data.bytes, data.length, 6, @"r");
-        if (!inbound && data.length >= 200) {
+        if (!inbound && data.length >= 20) {
             uint32_t dn = __sync_add_and_fetch(&st_dumpCount, 1);
-            if (dn <= 8) {
-                NSLog(@"[ShotTraceJB] OUT dump #%u bytes=%lu %@", dn,
-                      (unsigned long)data.length,
-                      st_dumpTree((const uint8_t *)data.bytes, data.length, 8));
+            if (dn <= 12) {
+                if (data.length >= 200)
+                    NSLog(@"[ShotTraceJB] OUT dump #%u bytes=%lu %@", dn,
+                          (unsigned long)data.length,
+                          st_dumpTree((const uint8_t *)data.bytes, data.length, 8));
                 st_rawScanJB((const uint8_t *)data.bytes, data.length);
             }
         }

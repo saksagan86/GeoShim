@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - diagnostics/cheapshot-netlog-20261214
       - diagnostics/exit-backtrace-20261026
       - diagnostics/iossecuritysuite-check-20261026
       - diagnostics/trace2-latency-observer-20261026

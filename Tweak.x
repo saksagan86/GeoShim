@@ -760,6 +760,69 @@ static void gs_reconcileManagers(void) {
     }
 }
 
+#pragma mark - Net log (Cheapshot diagnostics)
+
+static IMP gNetTaskOrig = NULL;
+
+static NSString *gs_netLogPath(void) {
+    static NSString *p = nil;
+    if (!p) {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                              NSUserDomainMask, YES) firstObject];
+        p = [docs stringByAppendingPathComponent:@"cheapshot_net.log"];
+    }
+    return p;
+}
+
+static void gs_netLog(NSString *fmt, ...) {
+    va_list a; va_start(a, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a];
+    va_end(a);
+    NSData *d = [[s stringByAppendingString:@"\n\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gs_netLogPath()];
+    if (!fh) { [d writeToFile:gs_netLogPath() atomically:NO]; }
+    else { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
+}
+
+static BOOL gs_netInteresting(NSURL *u) {
+    return [u.absoluteString containsString:@"cheapshot."];
+}
+
+static NSURLSessionDataTask *gs_netDataTask(id self, SEL _cmd, NSURLRequest *req,
+                                            void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    BOOL interesting = gs_netInteresting(req.URL);
+    if (interesting) {
+        gs_netLog(@"REQ %@ %@\nHDR %@\nBODY %@", req.HTTPMethod, req.URL.absoluteString,
+                  req.allHTTPHeaderFields,
+                  req.HTTPBody ? [[NSString alloc] initWithData:req.HTTPBody
+                                                       encoding:NSUTF8StringEncoding] : @"<nil>");
+    }
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) =
+    ^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (interesting) {
+            NSHTTPURLResponse *h = (NSHTTPURLResponse *)r;
+            gs_netLog(@"RESP %@ [%ld]\nHDR %@\nBODY %@", req.URL.absoluteString,
+                      (long)h.statusCode, h.allHTTPHeaderFields,
+                      d ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"<binary>")
+                        : @"<nil>");
+        }
+        if (handler) handler(d, r, e);
+    };
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))gNetTaskOrig)
+             (self, _cmd, req, wrapped);
+}
+
+static void gs_installNetLog(void) {
+    Class c = objc_getClass("NSURLSession");
+    Method m = c ? class_getInstanceMethod(c, @selector(dataTaskWithRequest:completionHandler:)) : NULL;
+    if (m) {
+        gNetTaskOrig = method_getImplementation(m);
+        method_setImplementation(m, (IMP)gs_netDataTask);
+    }
+    gs_netLog(@"# installed pid=%d path=%@", (int)getpid(), gs_netLogPath());
+    NSLog(@"[GeoShimNet] log at %@", gs_netLogPath());
+}
+
 #pragma mark - App-side fallback: CLLocationManager hooks
 
 %group GSClientHooks
@@ -982,6 +1045,9 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         // be cleanly removed.
         GSConfig *config = [GSConfig current];
         NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+        if ([bundleID isEqualToString:@"co.cheapshot.new"]) {
+            gs_installNetLog();
+        }
         if (![config appFallbackEnabledForBundle:bundleID]) {
             GSLog(@"app fallback excluded for %@ (master=%d, %lu app(s) excluded)",
                   bundleID, config.appFallback, (unsigned long)config.disabledBundles.count);

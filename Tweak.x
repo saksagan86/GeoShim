@@ -823,6 +823,60 @@ static void gs_installNetLog(void) {
     NSLog(@"[GeoShimNet] log at %@", gs_netLogPath());
 }
 
+static IMP gWsSendDataOrig = NULL;
+static IMP gWsSendDataErrorOrig = NULL;
+static IMP gWsSendStringOrig = NULL;
+static IMP gWsHandleMessageOrig = NULL;
+
+static void gs_wsSendData(id self, SEL _cmd, NSData *d) {
+    gs_netLog(@"WS OUT %@", [d base64EncodedStringWithOptions:0]);
+    if (gWsSendDataOrig) ((void (*)(id, SEL, NSData *))gWsSendDataOrig)(self, _cmd, d);
+}
+
+static BOOL gs_wsSendDataError(id self, SEL _cmd, NSData *d, NSError **err) {
+    gs_netLog(@"WS OUT %@", [d base64EncodedStringWithOptions:0]);
+    if (gWsSendDataErrorOrig)
+        return ((BOOL (*)(id, SEL, NSData *, NSError **))gWsSendDataErrorOrig)(self, _cmd, d, err);
+    return NO;
+}
+
+static void gs_wsSendString(id self, SEL _cmd, NSString *s) {
+    gs_netLog(@"WS OUT str %@", s);
+    if (gWsSendStringOrig) ((void (*)(id, SEL, NSString *))gWsSendStringOrig)(self, _cmd, s);
+}
+
+static void gs_wsHandleMessage(id self, SEL _cmd, id m) {
+    if ([m isKindOfClass:[NSData class]]) {
+        gs_netLog(@"WS IN %@", [(NSData *)m base64EncodedStringWithOptions:0]);
+    } else {
+        gs_netLog(@"WS IN %@", m);
+    }
+    if (gWsHandleMessageOrig) ((void (*)(id, SEL, id))gWsHandleMessageOrig)(self, _cmd, m);
+}
+
+static void gs_installWsTrace(void) {
+    Class c = objc_getClass("SRWebSocket");
+    if (!c) { gs_netLog(@"# SRWebSocket missing"); return; }
+    Method m;
+    if ((m = class_getInstanceMethod(c, @selector(sendData:)))) {
+        gWsSendDataOrig = method_getImplementation(m);
+        method_setImplementation(m, (IMP)gs_wsSendData);
+    }
+    if ((m = class_getInstanceMethod(c, @selector(sendData:error:)))) {
+        gWsSendDataErrorOrig = method_getImplementation(m);
+        method_setImplementation(m, (IMP)gs_wsSendDataError);
+    }
+    if ((m = class_getInstanceMethod(c, @selector(sendString:)))) {
+        gWsSendStringOrig = method_getImplementation(m);
+        method_setImplementation(m, (IMP)gs_wsSendString);
+    }
+    if ((m = class_getInstanceMethod(c, @selector(handleMessage:)))) {
+        gWsHandleMessageOrig = method_getImplementation(m);
+        method_setImplementation(m, (IMP)gs_wsHandleMessage);
+    }
+    gs_netLog(@"# ws trace installed");
+}
+
 #pragma mark - App-side fallback: CLLocationManager hooks
 
 %group GSClientHooks
@@ -1047,6 +1101,7 @@ static void gs_prefsChanged(CFNotificationCenterRef center, void *observer,
         NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
         if ([bundleID isEqualToString:@"co.cheapshot.new"]) {
             gs_installNetLog();
+            gs_installWsTrace();
         }
         if (![config appFallbackEnabledForBundle:bundleID]) {
             GSLog(@"app fallback excluded for %@ (master=%d, %lu app(s) excluded)",

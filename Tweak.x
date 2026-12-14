@@ -802,7 +802,7 @@ static NSURLSessionDataTask *gs_netDataTask(id self, SEL _cmd, NSURLRequest *req
         if (interesting) {
             NSHTTPURLResponse *h = (NSHTTPURLResponse *)r;
             gs_netLog(@"RESP %@ [%ld]\nHDR %@\nBODY %@", req.URL.absoluteString,
-                      (long)h.statusCode, h.allHTTPHeaderFields,
+                      (long)h.statusCode, h.allHeaderFields,
                       d ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"<binary>")
                         : @"<nil>");
         }
